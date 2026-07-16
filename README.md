@@ -39,3 +39,5 @@ python app.py
 The datasets used for training and route calculation are hosted on Kaggle due to file size constraints:
 * Download the data files from the [Kaggle Dataset Link](https://kaggle.com).
 * Place the downloaded `.csv` files inside a folder named `data/` in the project root directory before running `app.py`.
+* * Download the data files from the [Kaggle Dataset Link](https://kaggle.com).
+
