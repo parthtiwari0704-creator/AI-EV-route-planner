@@ -38,7 +38,7 @@ def main(argv=None):
         net = build_network()
         model, conf = load_production_model()
         o = EnergyOracle(net, model, VEHICLES[a.vehicle], a.temp)
-        p = plan_route(net, o, net.city(a.origin), net.city(a.dest), a.soc, a.hour, q=conf.factor(a.alpha))
+        p = plan_route(net, o, net.city(a.origin), net.city(a.dest), a.soc, a.hour, q=conf.factor(a.alpha, VEHICLES[a.vehicle].kind))
         if not p.feasible:
             print(f"No route keeps the {int(a.alpha * 100)} % risk guarantee — try a higher alpha or a larger battery.")
             return
@@ -46,7 +46,11 @@ def main(argv=None):
               f"(drive {p.drive_h:.1f}, wait {p.wait_h:.1f}, charge {p.charge_h:.1f}), ₹{p.cost_rs:,.0f}, arrive {100 * p.arrive_soc:.0f} %")
         for s in p.stops:
             n = net.nodes[s.node]
-            print(f"  charge at {n.name} ({n.hub.power_kw:.0f} kW): {100 * s.arrive_soc:.0f}% → {100 * s.target_soc:.0f}%, "
+            from .network import charge_point
+
+            cp = charge_point(n, o.veh)
+            kind = "15 A socket" if n.hub is None else f"{cp.power_kw:.0f} kW hub"
+            print(f"  charge at {n.name} ({kind}): {100 * s.arrive_soc:.0f}% → {100 * s.target_soc:.0f}%, "
                   f"wait {60 * s.wait_h:.0f} min, charge {60 * s.charge_h:.0f} min, ₹{s.cost_rs:.0f}")
     else:
         import uvicorn

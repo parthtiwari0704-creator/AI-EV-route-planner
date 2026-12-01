@@ -6,6 +6,7 @@ import math
 import numpy as np
 
 SERVICE_H = 0.6  # mean charging session length at a fast-charging hub (hours)
+STOP_OVERHEAD_H = 0.15  # pull in, find the charger, plug in, pay, pull out (~9 min per stop)
 
 
 def arrival_profile(hour: float) -> float:

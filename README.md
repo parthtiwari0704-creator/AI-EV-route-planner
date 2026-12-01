@@ -2,6 +2,8 @@
 
 **v2.0, research edition.** The original version (a Random Forest battery predictor and Haversine distances between 7 cities) is kept in [`legacy/`](legacy/).
 
+It supports **cars and electric two-wheelers** (Ather 450X, Ola S1 Pro, TVS iQube). Scooters are kept off expressways, capped at their cruising speed, and can top up from ordinary 15 A sockets at dhabas and petrol pumps.
+
 Existing EV route planners treat predicted energy use as exact. A plan that is optimal on paper can leave a driver stranded when the driving style, payload, wind or heat differ from what was assumed. EVRoute-India plans routes **and** charging stops so that the risk of running below a 10 % reserve is controlled at a level you choose (α). It does this with:
 
 1. a **physics-informed energy model**: gradient boosting learns the residual of a vehicle-dynamics model, so physics carries extrapolation and ML adds corrections;
@@ -10,18 +12,28 @@ Existing EV route planners treat predicted energy use as exact. A plan that is o
 4. **online adaptation**: the safety margin shrinks as the trip reveals its real consumption;
 5. a **charging-desert analysis**: which city pairs are safely reachable, and where new hubs help most.
 
-## Results (synthetic Indian highway network, 60 city pairs × 50 simulated executions)
+## Results (synthetic Indian highway network; each plan executed 50× in a stochastic simulator)
+
+**Cars** (60 city pairs, 150–1300 km)
 
 | Method | Stranded | Below 10 % reserve | Extra time |
 |---|---|---|---|
-| Naive (shortest route, charge to full when low; v1-style) | 11.8 % | 32.6 % | +4.3 % (and 35 % of trips get no plan at all) |
-| Deterministic optimum | 8.3 % | 39.9 % | baseline |
-| **Risk-aware α = 0.05** | **0.43 %** | **4.9 %** (target 5 %) | +9.3 % |
-| **Risk-aware α = 0.2 + online** | **0.49 %** | 6.5 % | +8.6 % |
+| Naive (shortest route, charge to full when low; v1-style) | 16.8 % | 45.9 % | +7.9 % |
+| Deterministic optimum | 4.9 % | 31.9 % | baseline |
+| **Risk-aware α = 0.05** | **0.5 %** | **3.6 %** (target ≤ 5 %) | +2.8 % |
+| **Risk-aware α = 0.2 + online learning** | **0.1 %** | 2.1 % | +1.6 % |
 
-- **The guarantee holds in simulation:** reserve violations track the target, at 19.0 / 10.0 / 4.9 % for α = 0.2 / 0.1 / 0.05.
-- **The energy model generalises better:** under unseen terrain and unseen vehicles, the physics-informed model has −0.4 % and −0.7 % bias, versus −2.9 % and −9.3 % for the original Random Forest.
-- **Charging deserts:** a 24-kWh car can safely connect only 16 % of city pairs at α = 0.05; adding 5 greedily placed hubs raises this to 31 %.
+**Electric scooters** (30 city pairs, 50–250 km, no expressways, 15 A socket top-ups allowed)
+
+| Method | Stranded | Below 10 % reserve | Extra time |
+|---|---|---|---|
+| Deterministic optimum | 16.8 % | 38.3 % | baseline |
+| **Risk-aware α = 0.05** | **0.9 %** | 3.4 % | +31 % (slow socket charging) |
+| **Risk-aware α = 0.2 + online learning** | **1.5 %** | 9.2 % | +11 % |
+
+- **Separate calibration matters for scooters.** At a 95 % target, pooling scooters with cars gives only 90.6 % coverage; calibrating each class separately (Mondrian) gives 95.8 %. Cars get tighter, still-valid margins (93.4 % instead of an over-cautious 99 %).
+- **The energy model generalises better:** under unseen terrain and unseen vehicles, the physics-informed model has −0.5 % and −0.5 % bias, versus −5.3 % and −10.5 % for the original Random Forest.
+- **Charging deserts:** a 24-kWh car can safely connect 74 % of city pairs at α = 0.05, and five greedily placed hubs raise this to 100 %. With socket charging, a 3.7-kWh scooter reaches 100 %, but a 2.6-kWh scooter only 9 %, because some hilly 45-km segments exceed its safe range.
 
 Numbers come from `python -m evroute experiments` and change slightly with the random seed. **All data is synthetic** (see Limitations).
 
@@ -44,7 +56,7 @@ Command-line planning:
 python -m evroute plan Delhi Lucknow --vehicle nexon --soc 0.9 --temp 34 --hour 7 --alpha 0.05
 ```
 
-Tests: `pytest -q` (10 tests, covering physics sanity, network integrity, calibration coverage, the reserve constraint, risk reduction and the API).
+Tests: `pytest -q` (12 tests, covering two-wheeler rules, physics sanity, network integrity, calibration coverage, the reserve constraint, risk reduction and the API).
 
 ## Web planner
 - An interactive map (OpenStreetMap via Leaflet; an offline fallback map is used when there is no internet).
@@ -56,7 +68,7 @@ Tests: `pytest -q` (10 tests, covering physics sanity, network integrity, calibr
 ## Repository layout
 ```
 evroute/
-  vehicles.py      5 Indian-market EV profiles (approximate specs)
+  vehicles.py      5 cars + 3 electric scooters (approximate specs)
   physics.py       vehicle-dynamics energy model, HVAC, CC-CV charging curve
   network.py       43-city highway network, elevation, charging hubs; real-data loaders
   simulator.py     stochastic ground truth (driver, wind, payload, traffic, unmodelled losses)

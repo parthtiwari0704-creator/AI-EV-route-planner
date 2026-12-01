@@ -99,7 +99,7 @@ def make_figures(r, runs, net):
     # 5 network + siting
     fig, ax = plt.subplots(figsize=(5.6, 5.6))
     _draw_network(ax, net)
-    marks = {"nexon": ("*", "#b8322a"), "tiago": ("P", "#d9822b")}
+    marks = {"nexon": ("*", "#b8322a"), "tiago": ("P", "#d9822b"), "ather": ("D", "#7a4fb5")}
     for vk, tr in C["siting"].items():
         pts = [t for t in tr if t["added"]]
         if pts:
@@ -117,7 +117,7 @@ def make_figures(r, runs, net):
     o = EnergyOracle(net, model, VEHICLES["nexon"], 34.0)
     a, b = net.city("Delhi"), net.city("Lucknow")
     fig, axs = plt.subplots(1, 2, figsize=(9, 3.8), gridspec_kw={"width_ratios": [1.4, 1]})
-    for name, q, c in (("deterministic", 1.0, COL["deterministic"]), ("risk-aware α=0.05", conf.factor(0.05), COL["risk_0.05"])):
+    for name, q, c in (("deterministic", 1.0, COL["deterministic"]), ("risk-aware α=0.05", conf.factor(0.05, "car"), COL["risk_0.05"])):
         p = plan_route(net, o, a, b, 0.9, 7, q=q)
         if not p.feasible:
             continue

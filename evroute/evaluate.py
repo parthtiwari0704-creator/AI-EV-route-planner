@@ -16,10 +16,10 @@ import numpy as np
 import pandas as pd
 
 from .energy_model import Conformal, Hybrid, evaluate_models, split_trips
-from .network import Network
+from .network import Network, charge_point
 from .physics import charge_time_h
 from .planner import EnergyOracle, Plan, plan_naive, plan_route, shortest_path
-from .queueing import expected_wait_h, tod_multiplier
+from .queueing import STOP_OVERHEAD_H, expected_wait_h, tod_multiplier
 from .simulator import TripContext, climate_temp, true_segment_energy
 from .vehicles import VEHICLES
 
@@ -41,7 +41,7 @@ def execute(net: Network, plan: Plan, oracle: EnergyOracle, soc_start: float, de
     for k, si in enumerate(segs):
         node = net.segs[si].a
         hour = (depart_hour + t) % 24
-        hub = net.nodes[node].hub
+        hub = charge_point(net.nodes[node], veh)
         target = stops[node].target_soc if node in stops else None
         if adaptive and hub is not None and k > 0:
             # predicted energy to the next planned stop (or destination)
@@ -61,7 +61,7 @@ def execute(net: Network, plan: Plan, oracle: EnergyOracle, soc_start: float, de
             if soc < need:
                 target = max(target or 0.0, min(1.0, need + 0.03))
         if target is not None and hub is not None and soc < target - 1e-6:
-            wait = expected_wait_h(hub, hour)
+            wait = expected_wait_h(hub, hour) + STOP_OVERHEAD_H
             ch = charge_time_h(max(soc, 0.0), target, hub.power_kw, veh)
             cost += (target - soc) * C / 0.93 * hub.price_rs_kwh * tod_multiplier(hour + wait)
             t += wait + ch
@@ -93,9 +93,10 @@ def _od_pairs(net, rng, n, lo=150, hi=1300):
 
 
 def planning_study(net, model, conf: Conformal, n_od: int = 50, n_sim: int = 40, seed: int = 1,
-                   vehicles=("nexon", "zsev", "atto3"), alphas=(0.2, 0.1, 0.05), log=print) -> dict:
+                   vehicles=("nexon", "zsev", "atto"), alphas=(0.2, 0.1, 0.05), log=print,
+                   km_range=(150, 1300)) -> dict:
     rng = np.random.default_rng(seed)
-    ods = _od_pairs(net, rng, n_od)
+    ods = _od_pairs(net, rng, n_od, *km_range)
     rows = []
     t0 = time.time()
     for i, (a, b, km) in enumerate(ods):
@@ -104,10 +105,11 @@ def planning_study(net, model, conf: Conformal, n_od: int = 50, n_sim: int = 40,
         hour = float(rng.uniform(5, 10))
         soc0 = float(rng.uniform(0.75, 1.0))
         oracle = EnergyOracle(net, model, veh, temp)
+        kind = veh.kind
         plans = {"naive": plan_naive(net, oracle, a, b, soc0, hour),
                  "deterministic": plan_route(net, oracle, a, b, soc0, hour, q=1.0, method="deterministic")}
         for al in alphas:
-            plans[f"risk_{al}"] = plan_route(net, oracle, a, b, soc0, hour, q=conf.factor(al), method=f"risk_{al}")
+            plans[f"risk_{al}"] = plan_route(net, oracle, a, b, soc0, hour, q=conf.factor(al, kind), method=f"risk_{al}")
         plans["risk_0.2+adaptive"] = plans[f"risk_{alphas[0]}"]
         for name, p in plans.items():
             base = {"od": i, "origin": net.nodes[a].name, "dest": net.nodes[b].name, "km_sp": km, "veh": veh.key,
@@ -116,7 +118,7 @@ def planning_study(net, model, conf: Conformal, n_od: int = 50, n_sim: int = 40,
                 rows.append({**base, "sim": -1})
                 continue
             adaptive = name.endswith("adaptive")
-            q = conf.factor(alphas[0]) if adaptive else 1.0
+            q = conf.factor(alphas[0], kind) if adaptive else 1.0
             srng = np.random.default_rng(10_000 * seed + i)  # SAME real-world draws for every method
             for s in range(n_sim):
                 r = execute(net, p, oracle, soc0, hour, srng, adaptive=adaptive, q=q)
@@ -148,7 +150,7 @@ def hub_graph_reach(net, oracle, q, reserve=0.10, hour=11.0, extra_hubs=()):
     """Connected components of the 'safely reachable on one full charge' hub graph."""
     C = oracle.veh.battery_kwh
     budget = (1.0 - reserve) * C / q
-    hubs = [n.id for n in net.nodes if n.hub is not None] + list(extra_hubs)
+    hubs = [n.id for n in net.nodes if charge_point(n, oracle.veh) is not None] + list(extra_hubs)
     hubset = set(hubs)
     edges = {h: set() for h in hubs}
     for h in hubs:
@@ -162,6 +164,8 @@ def hub_graph_reach(net, oracle, q, reserve=0.10, hour=11.0, extra_hubs=()):
                 edges[h].add(u)
                 continue
             for si in net.adj[u]:
+                if not oracle.allowed(si):
+                    continue
                 s = net.segs[si]
                 nd = d + oracle.energy(si, hour)
                 if nd <= budget and nd < dist.get(s.b, np.inf):
@@ -189,19 +193,19 @@ def coverage(net, oracle, q, extra_hubs=()):
     return ok / len(pairs)
 
 
-def coverage_study(net, model, conf, vehicles=("tiago", "nexon", "zsev", "atto3", "ioniq5"),
+def coverage_study(net, model, conf, vehicles=("ather", "olapro", "iqube", "tiago", "nexon", "zsev", "atto", "ioniq"),
                    alphas=(None, 0.2, 0.05, 0.01), temp=32.0, n_new_hubs: int = 5) -> dict:
     rows = []
     for v in vehicles:
         o = EnergyOracle(net, model, VEHICLES[v], temp)
         for a in alphas:
-            q = 1.0 if a is None else conf.factor(a)
+            q = 1.0 if a is None else conf.factor(a, VEHICLES[v].kind)
             rows.append({"vehicle": v, "alpha": "median" if a is None else a, "coverage": coverage(net, o, q)})
     # greedy siting of new hubs (α = 0.05) for the two smallest-battery cars
     siting = {}
-    for vk in ("nexon", "tiago"):
+    for vk in ("nexon", "tiago", "ather"):
         o = EnergyOracle(net, model, VEHICLES[vk], temp)
-        q = conf.factor(0.05)
+        q = conf.factor(0.05, VEHICLES[vk].kind)
         cand = [n.id for n in net.nodes if n.hub is None]
         chosen, base = [], coverage(net, o, q)
         trace = [{"added": None, "coverage": base}]

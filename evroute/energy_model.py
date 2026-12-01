@@ -25,12 +25,12 @@ ML_FEATURES = ["km", "speed", "gain", "loss", "grade_up", "grade_down", "temp", 
 HYB_FEATURES = ["speed", "grade_up", "grade_down", "temp", "alt", "road", "hour", "mass", "cda", "crr", "eta", "phys_per_km"]
 
 
-def physics_kwh(df: pd.DataFrame, payload: float = 150.0) -> np.ndarray:
+def physics_kwh(df: pd.DataFrame) -> np.ndarray:
     out = np.empty(len(df))
     for key, idx in df.groupby("veh").indices.items():
         g = df.iloc[idx]
         out[idx] = nominal_energy_kwh(VEHICLES[key], g.km.values, g.speed.values, g.gain.values, g.loss.values,
-                                      g.temp.values, g.road_name.values, payload, g.alt.values)
+                                      g.temp.values, g.road_name.values, None, g.alt.values)
     return out
 
 
@@ -99,19 +99,34 @@ MODELS = {c.name: c for c in (LegacyRF, Physics, PureGBM, Hybrid)}
 
 # ---------------------------------------------------------------- conformal calibration
 class Conformal:
+    """Trip-level split conformal calibration, Mondrian by vehicle class.
+
+    Cars and two-wheelers have very different error structures (a pillion passenger changes a
+    scooter's mass by ~50 %), so the calibration ratios are kept separately per class; the
+    guarantee then holds within each class rather than only on average over the mix."""
+
     def __init__(self, model: EnergyModel):
         self.model = model
+        self.by_kind: dict[str, np.ndarray] = {}
 
     def calibrate(self, cal: pd.DataFrame):
         p = self.model.predict(cal)
-        g = cal.assign(p=p).groupby("trip")[["energy", "p"]].sum()
-        self.ratios = np.sort((g.energy / g.p).values)
+        d = cal.assign(p=p, kind=cal.veh.map(lambda k: VEHICLES[k].kind))
+        g = d.groupby("trip").agg(energy=("energy", "sum"), p=("p", "sum"), kind=("kind", "first"))
+        r = g.energy / g.p
+        self.ratios = np.sort(r.values)
+        self.by_kind = {k: np.sort(r[g.kind == k].values) for k in g.kind.unique()}
         return self
 
-    def factor(self, alpha: float) -> float:
-        n = len(self.ratios)
+    @staticmethod
+    def _q(ratios: np.ndarray, alpha: float) -> float:
+        n = len(ratios)
         k = min(n - 1, int(np.ceil((n + 1) * (1 - alpha))) - 1)
-        return float(self.ratios[max(k, 0)])
+        return float(ratios[max(k, 0)])
+
+    def factor(self, alpha: float, kind: str | None = None) -> float:
+        r = self.by_kind.get(kind) if kind else None
+        return self._q(r if r is not None and len(r) >= 30 else self.ratios, alpha)
 
 
 # ---------------------------------------------------------------- evaluation
@@ -146,7 +161,7 @@ def evaluate_models(df: pd.DataFrame, seed: int = 0) -> dict:
     shifts = {
         "unseen_terrain": (~df.trip.isin(hilly_trips), df.trip.isin(hilly_trips)),
         "unseen_heat": (df.true_temp <= 38, df.true_temp > 41),
-        "unseen_vehicle": (df.veh != "ioniq5", df.veh == "ioniq5"),
+        "unseen_vehicle": (df.veh != "ioniq", df.veh == "ioniq"),
     }
     for name, (mtr, mte) in shifts.items():
         trips_tr = set(df.trip[mtr]) - set(df.trip[~mtr])  # trips entirely inside the training domain
@@ -160,11 +175,19 @@ def evaluate_models(df: pd.DataFrame, seed: int = 0) -> dict:
     hyb = Hybrid().fit(tr)
     cp = Conformal(hyb).calibrate(cal)
     p = hyb.predict(te)
-    g = te.assign(p=p).groupby("trip")[["energy", "p"]].sum()
-    cov = {}
+    d = te.assign(p=p, kind=te.veh.map(lambda k: VEHICLES[k].kind))
+    g = d.groupby("trip").agg(energy=("energy", "sum"), p=("p", "sum"), kind=("kind", "first"))
+    cov, cov_kind = {}, {}
     for a in (0.2, 0.1, 0.05, 0.01):
         q = cp.factor(a)
         cov[str(a)] = {"factor": q, "coverage": float(np.mean(g.energy <= q * g.p)), "target": 1 - a}
+        for k in g.kind.unique():
+            m = g.kind == k
+            pooled = float(np.mean(g.energy[m] <= q * g.p[m]))
+            mond = float(np.mean(g.energy[m] <= cp.factor(a, k) * g.p[m]))
+            cov_kind.setdefault(k, {})[str(a)] = {"pooled_coverage": pooled, "mondrian_coverage": mond,
+                                                  "factor": cp.factor(a, k), "target": 1 - a}
     res["conformal"] = cov
+    res["conformal_by_kind"] = cov_kind
     res["_fitted"] = fitted
     return res

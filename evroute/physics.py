@@ -35,11 +35,11 @@ def hvac_kw(temp_c):
 
 
 def nominal_energy_kwh(veh: Vehicle, dist_km, speed_kmh, gain_m, loss_m, temp_c, road="nh",
-                       payload_kg=150.0, alt_m=0.0):
+                       payload_kg=None, alt_m=0.0):
     """Vectorised nominal energy (kWh) for road segments."""
     d = np.asarray(dist_km, float) * 1000
     v = np.maximum(np.asarray(speed_kmh, float), 5) / 3.6
-    m = veh.mass_kg + np.asarray(payload_kg, float)
+    m = veh.mass_kg + np.asarray(veh.payload_kg if payload_kg is None else payload_kg, float)
     rho = air_density(temp_c, alt_m)
     stops = np.vectorize(STOPS_PER_KM.get)(road) if not isinstance(road, str) else STOPS_PER_KM[road]
     f_road = m * G * veh.crr + 0.5 * rho * veh.cda_m2 * v ** 2
@@ -47,7 +47,7 @@ def nominal_energy_kwh(veh: Vehicle, dist_km, speed_kmh, gain_m, loss_m, temp_c,
     e_pot = m * G * (np.asarray(gain_m) / veh.eta_drive - veh.eta_regen * np.asarray(loss_m))
     e_kin = stops * d / 1000 * 0.5 * m * v ** 2 * (1 - veh.eta_regen) / veh.eta_drive
     hours = d / v / 3600
-    e_aux = (veh.aux_kw + hvac_kw(temp_c)) * hours * J_PER_KWH
+    e_aux = (veh.aux_kw + hvac_kw(temp_c) * veh.has_hvac) * hours * J_PER_KWH
     e = e_trac + e_pot + e_kin + e_aux
     return np.maximum(e, e_aux) / J_PER_KWH
 
@@ -56,7 +56,7 @@ def nominal_energy_kwh(veh: Vehicle, dist_km, speed_kmh, gain_m, loss_m, temp_c,
 def charge_power_kw(soc, station_kw: float, veh: Vehicle):
     peak = min(station_kw, veh.max_dc_kw)
     soc = np.asarray(soc, float)
-    if station_kw <= 22:  # AC: on-board charger, nearly flat until 90 %
+    if peak <= 22:  # AC / portable charger (all two-wheelers): nearly flat until 90 %
         taper = np.where(soc < 0.9, 1.0, 1.0 - 6.0 * (soc - 0.9))
     else:
         taper = np.interp(soc, [0.0, 0.55, 0.80, 1.0], [1.0, 1.0, 0.5, 0.15])

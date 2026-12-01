@@ -13,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import __version__
-from .network import build_network
+from .network import build_network, charge_point
 from .pipeline import ART, PAPER, load_production_model
 from .planner import EnergyOracle, plan_naive, plan_route
 from .vehicles import VEHICLES
@@ -39,8 +39,9 @@ def meta() -> dict[str, Any]:
                   "price": n.hub.price_rs_kwh, "city": n.is_city} for n in net.nodes if n.hub],
         "roads": [[[net.nodes[s.a].lat, net.nodes[s.a].lon], [net.nodes[s.b].lat, net.nodes[s.b].lon], s.road]
                   for s in net.segs[::2]],
-        "vehicles": [{"key": v.key, "name": v.name, "kwh": v.battery_kwh, "dc_kw": v.max_dc_kw} for v in VEHICLES.values()],
-        "conformal": {str(a): conf.factor(a) for a in (0.2, 0.1, 0.05, 0.01)},
+        "vehicles": [{"key": v.key, "name": v.name, "kwh": v.battery_kwh, "dc_kw": v.max_dc_kw, "kind": v.kind}
+                     for v in VEHICLES.values()],
+        "conformal": {k: {str(a): conf.factor(a, k) for a in (0.2, 0.1, 0.05, 0.01)} for k in ("car", "2w")},
     }
 
 
@@ -65,7 +66,8 @@ def _plan_json(net, p, oracle, body: PlanIn, sims: int, adaptive_q: float | None
            "wait_h": p.wait_h, "charge_h": p.charge_h, "cost_rs": p.cost_rs, "arrive_soc": p.arrive_soc,
            "q": p.q, "coords": coords, "soc_profile": p.soc_profile,
            "stops": [{"name": net.nodes[s.node].name, "lat": net.nodes[s.node].lat, "lon": net.nodes[s.node].lon,
-                      "kw": net.nodes[s.node].hub.power_kw, "arrive_soc": s.arrive_soc, "target_soc": s.target_soc,
+                      "kw": charge_point(net.nodes[s.node], oracle.veh).power_kw,
+                      "socket": net.nodes[s.node].hub is None, "arrive_soc": s.arrive_soc, "target_soc": s.target_soc,
                       "wait_min": 60 * s.wait_h, "charge_min": 60 * s.charge_h, "cost_rs": s.cost_rs} for s in p.stops]}
     if sims:
         from .evaluate import execute
@@ -94,7 +96,8 @@ def plan(body: PlanIn) -> dict[str, Any]:
     if a == b:
         raise HTTPException(400, "origin and destination are the same")
     oracle = EnergyOracle(net, model, VEHICLES[body.vehicle], body.temp)
-    q = conf.factor(body.alpha)
+    kind = VEHICLES[body.vehicle].kind
+    q = conf.factor(body.alpha, kind)
     risk = plan_route(net, oracle, a, b, body.soc, body.hour, q=q, value_of_time_rs=body.value_of_time, method="risk_aware")
     det = plan_route(net, oracle, a, b, body.soc, body.hour, q=1.0, value_of_time_rs=body.value_of_time, method="deterministic")
     naive = plan_naive(net, oracle, a, b, body.soc, body.hour)
@@ -102,6 +105,16 @@ def plan(body: PlanIn) -> dict[str, Any]:
            "risk_aware": _plan_json(net, risk, oracle, body, body.simulate),
            "deterministic": _plan_json(net, det, oracle, body, body.simulate),
            "naive": _plan_json(net, naive, oracle, body, body.simulate)}
+    if not risk.feasible:
+        # find the smallest risk level that still gives a plan, so the user gets an actionable option
+        for a2 in (0.1, 0.15, 0.2, 0.3, 0.4):
+            if a2 <= body.alpha:
+                continue
+            p2 = plan_route(net, oracle, a, b, body.soc, body.hour, q=conf.factor(a2, kind), value_of_time_rs=body.value_of_time)
+            if p2.feasible:
+                res["suggested_alpha"] = a2
+                break
+        res["vehicle_kind"] = VEHICLES[body.vehicle].kind
     if risk.feasible and body.simulate:
         res["risk_aware_adaptive"] = _plan_json(net, risk, oracle, body, body.simulate, adaptive_q=q)
         res["risk_aware_adaptive"]["method"] = "risk_aware+online"

@@ -25,10 +25,10 @@ import numpy as np
 import pandas as pd
 
 from .energy_model import EnergyModel
-from .network import Network, haversine_km
+from .network import Network, charge_point, haversine_km
 from .physics import charge_time_h
-from .queueing import expected_wait_h, tod_multiplier
-from .simulator import features, planned_speed
+from .queueing import STOP_OVERHEAD_H, expected_wait_h, tod_multiplier
+from .simulator import allowed, features, planned_speed
 from .vehicles import Vehicle
 
 TARGETS = np.round(np.arange(0.3, 1.001, 0.1), 2)
@@ -69,7 +69,7 @@ class Plan:
 class EnergyOracle:
     """Caches per-segment predicted energy for one vehicle/temperature, per hour of day."""
 
-    def __init__(self, net: Network, model: EnergyModel, veh: Vehicle, temp_c: float, payload: float = 150.0):
+    def __init__(self, net: Network, model: EnergyModel, veh: Vehicle, temp_c: float, payload: float | None = None):
         self.net, self.model, self.veh, self.temp, self.payload = net, model, veh, temp_c, payload
         self.cache: dict[int, np.ndarray] = {}
 
@@ -82,7 +82,10 @@ class EnergyOracle:
 
     def drive_h(self, seg: int, hour: float) -> float:
         s = self.net.segs[seg]
-        return s.km / planned_speed(s.road, hour % 24)
+        return s.km / planned_speed(s.road, hour % 24, self.veh)
+
+    def allowed(self, seg: int) -> bool:
+        return allowed(self.net, seg, self.veh)
 
 
 def _lb_hours(net, a, b):
@@ -125,10 +128,10 @@ def plan_route(net: Network, oracle: EnergyOracle, origin: int, dest: int, soc_s
         keep(node, J, safe)
         hour = (depart_hour + t) % 24
         options = [(lab, 0.0)]
-        hub = net.nodes[node].hub
+        hub = charge_point(net.nodes[node], oracle.veh)
         if hub is not None and node != origin or (hub is not None and soc_start < 0.5 and node == origin):
             soc_mean = soc0 - e_leg / C
-            wait = expected_wait_h(hub, hour)
+            wait = expected_wait_h(hub, hour) + STOP_OVERHEAD_H
             for tgt in TARGETS:
                 if tgt <= soc_mean + 0.05:
                     continue
@@ -144,6 +147,8 @@ def plan_route(net: Network, oracle: EnergyOracle, origin: int, dest: int, soc_s
             J0, _, _, t0, c0, s0, e0, _, _ = opt
             h0 = (depart_hour + t0) % 24
             for si in net.adj[node]:
+                if not oracle.allowed(si):
+                    continue
                 s = net.segs[si]
                 if parent is not None and opt is lab and action and action[0] == "drive" and net.segs[action[1]].a == s.b:
                     continue  # no U-turn
@@ -196,7 +201,7 @@ def _reconstruct(net, oracle, lab, method, q, soc_start, created) -> Plan:
 
 
 # ---------------------------------------------------------------- naive baseline
-def shortest_path(net: Network, origin: int, dest: int) -> list[int]:
+def shortest_path(net: Network, origin: int, dest: int, veh: Vehicle | None = None) -> list[int]:
     dist = {origin: 0.0}
     prev: dict[int, int] = {}
     heap = [(0.0, origin)]
@@ -209,6 +214,8 @@ def shortest_path(net: Network, origin: int, dest: int) -> list[int]:
         if u == dest:
             break
         for si in net.adj[u]:
+            if veh is not None and not allowed(net, si, veh):
+                continue
             s = net.segs[si]
             nd = d + s.km
             if nd < dist.get(s.b, np.inf):
@@ -225,25 +232,25 @@ def shortest_path(net: Network, origin: int, dest: int) -> list[int]:
 
 def plan_naive(net: Network, oracle: EnergyOracle, origin: int, dest: int, soc_start: float, depart_hour: float,
                reserve: float = 0.10, value_of_time_rs: float = 300.0) -> Plan:
-    segs = shortest_path(net, origin, dest)
+    segs = shortest_path(net, origin, dest, oracle.veh)
     C = oracle.veh.battery_kwh
     p = Plan("naive", True, segs=segs, q=1.0)
     soc, t, km, cost = soc_start, 0.0, 0.0, 0.0
     p.soc_profile.append((0.0, soc, soc))
     for k, si in enumerate(segs):
         node = net.segs[si].a
-        hub = net.nodes[node].hub
+        hub = charge_point(net.nodes[node], oracle.veh)
         hour = (depart_hour + t) % 24
         # energy to the next hub along the path (or destination)
         need, j, h2 = 0.0, k, hour
         while j < len(segs):
             need += oracle.energy(segs[j], h2)
             h2 += oracle.drive_h(segs[j], h2)
-            if net.nodes[net.segs[j].b].hub is not None or j == len(segs) - 1:
+            if charge_point(net.nodes[net.segs[j].b], oracle.veh) is not None or j == len(segs) - 1:
                 break
             j += 1
         if hub is not None and k > 0 and soc - need / C < reserve:
-            wait = expected_wait_h(hub, hour)
+            wait = expected_wait_h(hub, hour) + STOP_OVERHEAD_H
             ch = charge_time_h(soc, 1.0, hub.power_kw, oracle.veh)
             price = (1.0 - soc) * C / 0.93 * hub.price_rs_kwh * tod_multiplier(hour + wait)
             p.stops.append(Stop(node, soc, 1.0, wait, ch, price, hour))

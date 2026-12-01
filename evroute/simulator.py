@@ -55,23 +55,31 @@ class TripContext:
 
     @staticmethod
     def sample(rng, vehicle: Vehicle, temp_c: float, hour: float) -> "TripContext":
+        # cars: 1–5 occupants + luggage; two-wheelers: rider, sometimes a pillion and luggage
+        payload = rng.uniform(80, 420) if vehicle.kind == "car" else rng.uniform(65, 175)
         return TripContext(vehicle, temp_c, hour, aggressiveness=float(rng.lognormal(0, 0.15)),
-                           speed_pref=float(rng.uniform(0.88, 1.10)), payload_kg=float(rng.uniform(80, 420)),
+                           speed_pref=float(rng.uniform(0.88, 1.10)), payload_kg=float(payload),
                            crr_mult=float(rng.lognormal(0, 0.10)), ac_mult=float(rng.uniform(0.6, 1.5)),
                            wind_ms=float(abs(rng.normal(0, 3.5))), wind_dir=float(rng.uniform(0, 2 * np.pi)),
                            temp_fc_err=float(rng.normal(0, 2.0)))
 
 
-def planned_speed(road: str, hour: float) -> float:
-    return FREE_SPEED[road] * traffic_factor(road, hour)
+def planned_speed(road: str, hour: float, veh: Vehicle | None = None) -> float:
+    v = FREE_SPEED[road] * traffic_factor(road, hour)
+    return min(v, veh.cruise_kmh) if veh is not None and veh.cruise_kmh else v
+
+
+def allowed(net: Network, seg_idx: int, veh: Vehicle) -> bool:
+    """Two-wheelers may not use access-controlled expressways."""
+    return veh.expressway_allowed or net.segs[seg_idx].road != "expressway"
 
 
 def true_segment_energy(net: Network, seg_idx: int, ctx: TripContext, hour: float, rng) -> tuple[float, float]:
     """Return (energy kWh, driving hours) for one segment under the true conditions."""
     s = net.segs[seg_idx]
     v_kmh = FREE_SPEED[s.road] * traffic_factor(s.road, hour) * ctx.speed_pref * rng.uniform(0.9, 1.05)
-    v_kmh = min(v_kmh, 125.0)
     veh = ctx.vehicle
+    v_kmh = min(v_kmh, 125.0 if veh.cruise_kmh is None else veh.cruise_kmh * ctx.speed_pref)
     v = v_kmh / 3.6
     a, b = net.nodes[s.a], net.nodes[s.b]
     heading = np.arctan2(b.lat - a.lat, b.lon - a.lon)
@@ -88,7 +96,11 @@ def true_segment_energy(net: Network, seg_idx: int, ctx: TripContext, hour: floa
     stops = STOPS_PER_KM[s.road] * (1 + 1.5 * (ctx.aggressiveness - 1))
     e_kin = max(stops, 0) * s.km * 0.5 * m * (v * ctx.aggressiveness ** 0.5) ** 2 * (1 - veh.eta_regen) / eta
     hours = d / v / 3600
-    p_hvac = hvac_kw(temp) * ctx.ac_mult + 0.5 * max(0.0, (temp - 35) / 10)  # cabin + battery cooling
+    if veh.has_hvac:
+        p_hvac = hvac_kw(temp) * ctx.ac_mult + 0.5 * max(0.0, (temp - 35) / 10)  # cabin + battery cooling
+    else:  # two-wheeler: passively cooled pack loses a little efficiency in heat
+        p_hvac = 0.0
+        eta *= 1 - 0.02 * max(0.0, (temp - 35) / 10)
     e_aux = (veh.aux_kw + p_hvac) * hours * J_PER_KWH
     e = (e_trac + e_pot + e_kin) / J_PER_KWH
     p_avg = max(e / hours, 0.0)
@@ -97,22 +109,24 @@ def true_segment_energy(net: Network, seg_idx: int, ctx: TripContext, hour: floa
     return float(e * rng.lognormal(0, 0.03)), float(hours)
 
 
-def features(net: Network, seg_idx: int, veh: Vehicle, temp_fc: float, hour: float, payload_kg: float = 150.0) -> dict:
+def features(net: Network, seg_idx: int, veh: Vehicle, temp_fc: float, hour: float, payload_kg: float | None = None) -> dict:
     """What the planner knows before the trip (no trip-level hidden factors)."""
     s = net.segs[seg_idx]
-    return {"km": s.km, "speed": planned_speed(s.road, hour), "gain": s.gain_m, "loss": s.loss_m,
+    payload_kg = veh.payload_kg if payload_kg is None else payload_kg
+    return {"km": s.km, "speed": planned_speed(s.road, hour, veh), "gain": s.gain_m, "loss": s.loss_m,
             "grade_up": s.gain_m / (s.km * 10), "grade_down": s.loss_m / (s.km * 10), "temp": temp_fc,
             "alt": s.alt_m, "road": ROAD_CODE[s.road], "hour": hour, "mass": veh.mass_kg + payload_kg,
             "cda": veh.cda_m2, "crr": veh.crr, "eta": veh.eta_drive, "battery": veh.battery_kwh, "veh": veh.key,
             "road_name": s.road}
 
 
-def random_trip(net: Network, rng, n_min: int = 3, n_max: int = 14) -> list[int]:
-    """Random walk without immediate U-turns."""
-    seg = int(rng.integers(len(net.segs)))
+def random_trip(net: Network, rng, n_min: int = 3, n_max: int = 14, veh: Vehicle | None = None) -> list[int]:
+    """Random walk without immediate U-turns (respecting the vehicle's road restrictions)."""
+    ok = (lambda i: True) if veh is None else (lambda i: allowed(net, i, veh))  # noqa: E731
+    seg = int(rng.choice([i for i in range(len(net.segs)) if ok(i)]))
     path = [seg]
     for _ in range(int(rng.integers(n_min, n_max + 1)) - 1):
-        nxt = [i for i in net.adj[net.segs[path[-1]].b] if net.segs[i].b != net.segs[path[-1]].a]
+        nxt = [i for i in net.adj[net.segs[path[-1]].b] if net.segs[i].b != net.segs[path[-1]].a and ok(i)]
         if not nxt:
             break
         path.append(int(rng.choice(nxt)))
@@ -136,7 +150,8 @@ def generate_dataset(net: Network, n_trips: int = 4000, seed: int = 0, vehicles=
         hour = float(rng.uniform(5, 23))
         ctx = TripContext.sample(rng, veh, temp, hour)
         h = hour
-        for si in random_trip(net, rng):
+        n_max = 14 if veh.kind == "car" else 6  # scooter trips are shorter
+        for si in random_trip(net, rng, n_max=n_max, veh=veh):
             e, dt = true_segment_energy(net, si, ctx, h, rng)
             f = features(net, si, veh, temp + ctx.temp_fc_err, h)
             f.update(trip=t, seg=si, energy=e, hours=dt, true_temp=temp)

@@ -27,11 +27,17 @@ def test_hybrid_beats_original_rf(setup):
 
 def test_conformal_coverage_close_to_target(setup):
     net, df, tr, cal, te, m, cp = setup
-    g = te.assign(p=m.predict(te)).groupby("trip")[["energy", "p"]].sum()
-    for a in (0.2, 0.1):
-        cov = np.mean(g.energy <= cp.factor(a) * g.p)
-        assert cov >= 1 - a - 0.05
-    assert cp.factor(0.05) > cp.factor(0.2) > 1.0
+    from evroute.vehicles import VEHICLES as V
+
+    d = te.assign(p=m.predict(te), kind=te.veh.map(lambda k: V[k].kind))
+    g = d.groupby("trip").agg(energy=("energy", "sum"), p=("p", "sum"), kind=("kind", "first"))
+    for kind in ("car", "2w"):
+        gk = g[g.kind == kind]
+        for a in (0.2, 0.1):
+            cov = np.mean(gk.energy <= cp.factor(a, kind) * gk.p)   # Mondrian: guarantee holds per class
+            assert cov >= 1 - a - 0.12, (kind, a, cov)   # ~200 test trips per class -> ±0.06 sampling noise
+    assert cp.factor(0.05, "car") > cp.factor(0.2, "car") > 1.0
+    assert cp.factor(0.05, "2w") > cp.factor(0.05, "car")            # scooters are less predictable
 
 
 def test_planner_respects_reserve_and_uses_hubs(setup):

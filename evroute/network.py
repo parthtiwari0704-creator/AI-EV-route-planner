@@ -1,7 +1,8 @@
 """Indian intercity highway network with elevation and charging hubs.
 
-43 cities connected along major national-highway / expressway corridors. Each corridor is
-split into ~40–90 km segments through intermediate highway waypoints, so that charging hubs
+43 cities connected along major national-highway / expressway corridors (plus the ordinary
+national highways that run parallel to expressways, which two-wheelers must use). Each corridor is
+split into segments of ≤45 km through intermediate highway waypoints, so that charging hubs
 can sit between cities, as on real highways.
 
 Data provenance (be explicit in any publication):
@@ -58,7 +59,18 @@ CORRIDORS = [
     ("Bhopal", "Nagpur", "nh", 6), ("Nagpur", "Hyderabad", "nh", 4), ("Hyderabad", "Bangalore", "nh", 4),
     ("Bangalore", "Chennai", "nh", 3), ("Bangalore", "Mysuru", "nh", 4), ("Pune", "Hyderabad", "nh", 4),
     ("Pune", "Bangalore", "nh", 5),
+    # ordinary national highways running parallel to expressways (two-wheelers are banned on expressways)
+    ("Mumbai", "Pune", "nh", 12), ("Ahmedabad", "Vadodara", "nh", 1), ("Ghaziabad", "Meerut", "nh", 1),
+    ("Agra", "Kanpur", "nh", 1),
 ]
+# Fast chargers in India cluster on the busiest national corridors (Golden Quadrilateral, NH-44,
+# NH-48, major expressways); hubs are placed more densely there.
+MAJOR = {("Delhi", "Gurugram"), ("Gurugram", "Jaipur"), ("Jaipur", "Ajmer"), ("Ajmer", "Udaipur"), ("Udaipur", "Ahmedabad"),
+         ("Ahmedabad", "Vadodara"), ("Vadodara", "Surat"), ("Surat", "Mumbai"), ("Mumbai", "Pune"), ("Pune", "Bangalore"),
+         ("Bangalore", "Chennai"), ("Hyderabad", "Bangalore"), ("Nagpur", "Hyderabad"), ("Delhi", "Panipat"),
+         ("Panipat", "Karnal"), ("Karnal", "Ambala"), ("Ambala", "Chandigarh"), ("Noida", "Agra"), ("Agra", "Lucknow"),
+         ("Delhi", "Meerut"), ("Kanpur", "Lucknow"), ("Kanpur", "Prayagraj"), ("Prayagraj", "Varanasi")}
+PARALLEL = {("Mumbai", "Pune"), ("Ahmedabad", "Vadodara")}
 DETOUR = {"expressway": 1.12, "nh": 1.22, "urban": 1.30, "hill": 1.60}
 FREE_SPEED = {"expressway": 95.0, "nh": 75.0, "urban": 35.0, "hill": 32.0}
 
@@ -123,7 +135,7 @@ class Network:
                               "ports": n.hub.ports, "price_rs_kwh": n.hub.price_rs_kwh} for n in self.nodes if n.hub])
 
 
-def build_network(seed: int = 7, hub_prob: float = 0.6, max_seg_km: float = 85.0) -> Network:
+def build_network(seed: int = 7, hub_prob: float = 0.35, max_seg_km: float = 45.0) -> Network:
     rng = np.random.default_rng(seed)
     nodes: list[Node] = []
     for name, (lat, lon, el, size) in CITIES.items():
@@ -146,10 +158,12 @@ def build_network(seed: int = 7, hub_prob: float = 0.6, max_seg_km: float = 85.0
             base = A.elev + f * (B.elev - A.elev)
             elev = max(0.0, base + rng.normal(0, rough * 6))
             hub = None
-            if rng.uniform() < hub_prob:
+            p_hub = min(0.9, hub_prob * 1.7) if (a_name, b_name) in MAJOR else hub_prob
+            if rng.uniform() < p_hub:
                 hub = Hub(power_kw=float(rng.choice([30, 60, 60, 120])), ports=int(rng.integers(1, 4)),
                           price_rs_kwh=float(round(rng.uniform(19, 26), 1)), busy=float(rng.uniform(0.2, 0.8)))
-            nm = f"{a_name}–{b_name} km {round(f * road_km)}"
+            tag = " Expwy" if road == "expressway" else (" NH" if (a_name, b_name) in PARALLEL else "")
+            nm = f"{a_name}–{b_name}{tag} km {round(f * road_km)}"
             nodes.append(Node(len(nodes), nm, lat, lon, elev, False, hub))
             chain.append(nodes[-1].id)
         chain.append(B.id)
@@ -165,6 +179,22 @@ def build_network(seed: int = 7, hub_prob: float = 0.6, max_seg_km: float = 85.0
     for i, s in enumerate(segs):
         adj[s.a].append(i)
     return Network(nodes, segs, adj)
+
+
+SOCKET_PRICE_RS_KWH = 10.0
+
+
+def charge_point(node: Node, veh) -> Hub | None:
+    """Where a given vehicle can charge at this node.
+
+    Cars: only public fast-charging hubs. Two-wheelers: any hub (limited by their on-board charger)
+    and, at every highway waypoint, an ordinary 15 A socket at a dhaba / petrol pump using the
+    portable charger — how intercity scooter trips are actually done in India."""
+    if node.hub is not None:
+        return node.hub
+    if getattr(veh, "portable_kw", 0) > 0:
+        return Hub(power_kw=veh.portable_kw, ports=1, price_rs_kwh=SOCKET_PRICE_RS_KWH, busy=0.0)
+    return None
 
 
 def load_stations_csv(path: str) -> pd.DataFrame:
