@@ -1,0 +1,216 @@
+% EVRoute-India — draft paper. Compile with `latexmk -pdf main.tex` (or upload the paper/ folder to Overleaf).
+% Uses IEEEtran when available (Overleaf, TeX Live full); otherwise an IEEE-like two-column fallback.
+\IfFileExists{IEEEtran.cls}{\documentclass[conference]{IEEEtran}\def\usingieee{}}{\documentclass[10pt,twocolumn]{article}}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\ifdefined\usingieee\else
+  \usepackage[margin=0.75in,columnsep=0.25in]{geometry}
+  \usepackage{titlesec}
+  \titleformat{\section}{\normalfont\scshape\centering}{\Roman{section}.}{0.5em}{}
+  \titleformat{\subsection}{\normalfont\itshape}{\Alph{subsection}.}{0.5em}{}
+  \newcommand{\IEEEauthorblockN}[1]{#1\\}
+  \newcommand{\IEEEauthorblockA}[1]{\small #1}
+  \newenvironment{IEEEkeywords}{\noindent\textit{Index Terms}---}{\par}
+\fi
+\newtheorem{proposition}{Proposition}
+\input{results_macros.tex}
+
+\begin{document}
+\title{Risk-Calibrated Route and Charging Planning for Electric Cars and Two-Wheelers on Indian Highways with a Physics-Informed, Conformally Calibrated Energy Model}
+
+\author{\IEEEauthorblockN{Parth Tiwari}
+\IEEEauthorblockA{MIT School of Computing, MIT ADT University, Pune, India\\ parthtiwari0704@gmail.com}
+% Add co-authors only with their explicit agreement and contribution.
+}
+\maketitle
+
+\begin{abstract}
+Range anxiety and sparse fast-charging infrastructure remain key barriers to inter-city electric-vehicle (EV) travel in India. Existing route planners treat predicted energy consumption as exact, so a plan that is optimal on paper can leave the driver stranded when driving style, payload, wind or heat differ from assumptions. We present \emph{EVRoute-India}, a planner that couples (i)~a physics-informed energy model, in which gradient boosting learns the multiplicative residual of a longitudinal-dynamics model, with (ii)~\emph{trip-level} split conformal calibration that yields a distribution-free inflation factor for a target risk~$\alpha$, and (iii)~a label-setting algorithm that jointly chooses the route, charging hubs and charge amounts under a non-linear charging curve, Erlang-C queueing delays and time-of-day tariffs, subject to the calibrated chance constraint. An online shrinkage estimator further adapts the margin during the trip. Calibration is \emph{Mondrian} by vehicle class, because electric two-wheelers, the majority of Indian EV sales, are far less predictable than cars; scooters may not use expressways and can top up from ordinary 15\,A sockets. On a \datanetworkkm-km network of 43 Indian cities and \datahubs\ fast-charging hubs, with five cars and three scooters, executed in a stochastic simulator over \nOD\ origin--destination pairs, the deterministic optimum leaves the vehicle stranded in \detstrandingPct\% of trips, while the risk-aware planner reduces this to \riskCstrandingPct\% ($\alpha{=}0.05$). Its empirical reserve-violation rates (\riskAreserveviolationPct\%, \riskBreserveviolationPct\%, \riskCreserveviolationPct\%) closely track the targets (20, 10, 5\%). With online adaptation, a loose $\alpha{=}0.2$ plan reaches \adaptstrandingPct\% stranding at only \adapttimevsdeterministicPct\% extra travel time. For scooters, deterministic plans strand \twdetstrandingPct\% of trips versus \twriskCstrandingPct\% for the risk-aware planner, and Mondrian calibration restores 95\% coverage (\twcovMondrianFive\% vs.\ \twcovPooledFive\% when pooled with cars). The physics-informed model has the lowest bias under unseen terrain and unseen vehicles. A coverage analysis identifies ``charging deserts'' and shows that \sitingtiagoN\ well-placed hubs raise the share of safely connected city pairs for a 24-kWh car from \sitingtiagoBefore\% to \sitingtiagoAfter\%.
+\end{abstract}
+
+\begin{IEEEkeywords}
+electric vehicles, electric two-wheelers, route planning, charging scheduling, conformal prediction, physics-informed machine learning, chance constraints, charging infrastructure
+\end{IEEEkeywords}
+
+\section{Introduction}
+India's electric-mobility transition is accelerating~\cite{niti2019mobility}, but long-distance travel is still constrained by limited fast-charging coverage and by uncertainty in how much energy a trip will actually take. Energy use depends on speed, gradient, temperature, payload, driving style and wind~\cite{fiori2016power,wu2015measurement}. A planner sees only part of this before departure.
+
+Classic EV routing computes shortest feasible paths with charging stops~\cite{baum2015shortest} and, in logistics, solves routing problems with recharging stations~\cite{schneider2014evrptw,pelletier2016goods} including non-linear charging~\cite{montoya2017nonlinear}. These methods usually take energy as deterministic. Stochastic formulations exist~\cite{sweda2017adaptive}, but they require a probabilistic model whose calibration is rarely verified on the decisions it supports.
+
+\textbf{Contributions.}
+\begin{enumerate}
+  \item A \emph{physics-informed} energy model that learns only the residual of a longitudinal-dynamics model, which is more robust under distribution shift (unseen terrain and vehicles) than pure machine learning or the original Random Forest predictor.
+  \item \emph{Trip-level conformal calibration}: an inflation factor $q_\alpha$ with a finite-sample coverage guarantee that accounts for the correlation of errors along a trip, which segment-level calibration ignores.
+  \item A \emph{risk-calibrated label-setting planner} that jointly optimises route, charging hubs and charge amounts under a CC--CV charging curve, Erlang-C waiting times and time-of-day prices.
+  \item An \emph{online adaptation} rule that narrows the safety margin as the trip reveals its true consumption ratio.
+  \item Support for \emph{electric two-wheelers}, the dominant EV segment in India: an expressway ban, a cruise-speed cap, no cabin air-conditioning, rider/pillion payload and opportunity charging from 15\,A sockets, together with \emph{Mondrian} (per-vehicle-class) conformal calibration.
+  \item A Monte Carlo evaluation, a charging-desert coverage analysis with greedy hub siting, and an open-source implementation with an interactive web planner.
+\end{enumerate}
+
+\section{Related Work}
+\textit{Energy models.} Power-based models derived from vehicle dynamics are interpretable and extrapolate well~\cite{fiori2016power}. Data-driven models capture effects missing from physics but can fail outside their training range. Physics-informed learning combines the two~\cite{karniadakis2021piml}. Large public driving datasets such as VED~\cite{oh2022ved} support such hybrids.
+
+\textit{EV routing and charging.} Shortest feasible paths with charging stops~\cite{baum2015shortest}, routing with recharging stations~\cite{schneider2014evrptw}, non-linear charging functions~\cite{montoya2017nonlinear} and adaptive policies~\cite{sweda2017adaptive} are the closest lines of work. We add calibrated risk control and queueing/tariff-aware objectives.
+
+\textit{Distribution-free uncertainty.} Conformal prediction~\cite{vovk2005algorithmic,angelopoulos2021gentle} and conformalised quantile regression~\cite{romano2019cqr} give finite-sample coverage under exchangeability. To our knowledge, trip-level conformal calibration has not previously been used as a chance constraint in EV route planning.
+
+\section{Problem Formulation}
+The road network is a directed graph $G=(V,E)$. Each segment $e$ has length $d_e$, elevation gain/loss $h^+_e,h^-_e$, road class and mean altitude. A subset $H\subseteq V$ hosts charging hubs with power $P_v$, $c_v$ ports and price $\pi_v$. A vehicle has usable capacity $C$, mass $m$, drag area $C_dA$, rolling coefficient $C_{rr}$ and efficiencies $\eta,\eta_r$.
+
+\textit{Nominal energy.} For speed $v$ and temperature $T$,
+\begin{multline}
+\hat E^{\mathrm{phys}}_e = \tfrac{1}{\eta}\big(mgC_{rr}+\tfrac12\rho(T)C_dAv^2\big)d_e + mg\big(\tfrac{h^+_e}{\eta}-\eta_r h^-_e\big)\\
++ n_s d_e \tfrac{m v^2}{2}\tfrac{1-\eta_r}{\eta} + (P_{\mathrm{aux}}+P_{\mathrm{hvac}}(T))\tfrac{d_e}{v}.
+\end{multline}
+
+\textit{Charging.} The charging power follows a CC--CV taper $P(s)=\min(P_v,P^{\max})\,\tau(s)$, and the time to charge from $s_1$ to $s_2$ is $\int_{s_1}^{s_2} C/(\eta_c P(s))\,ds$.
+
+\textit{Waiting.} Arrivals at hub $v$ follow an hour-dependent Poisson process. The expected wait is the Erlang-C $W_q$ of an M/M/$c_v$ queue~\cite{gross2008queueing}.
+
+\textit{Objective and chance constraint.} We minimise driving + waiting + charging time plus energy cost divided by the value of time. A plan is split into \emph{legs} between charging stops; with $s_0$ the SOC at the start of a leg and $E_{\mathrm{leg}}$ its true energy, we require
+\begin{equation}
+\Pr\big(s_0 C - E_{\mathrm{leg}} \ge r C\big) \ge 1-\alpha \label{eq:cc}
+\end{equation}
+for a reserve $r$ (10\%) and every leg.
+
+\section{Method}
+\subsection{Physics-informed energy model}
+Gradient boosting~\cite{friedman2001greedy} learns $g(\mathbf{x})\approx\log\!\big(E/\hat E^{\mathrm{phys}}\big)$ from planner-side features: speed, grades, forecast temperature, altitude, road class, hour, vehicle parameters, and the physics prediction per km. The prediction is $\hat E=\hat E^{\mathrm{phys}}\exp(g(\mathbf{x}))$. Physics carries the extrapolation; learning corrects systematic deviations such as motor-efficiency maps, battery losses and thermal management.
+
+\subsection{Trip-level conformal calibration}
+On held-out calibration trips $i=1..n$ we compute ratios $R_i=\sum_e E_{ie}/\sum_e \hat E_{ie}$ and let $q_\alpha$ be the $\lceil (n+1)(1-\alpha)\rceil$-th smallest $R_i$.
+\begin{proposition}
+If a new trip is exchangeable with the calibration trips, $\Pr\big(\sum_e E_e \le q_\alpha\sum_e \hat E_e\big)\ge 1-\alpha$~\cite{vovk2005algorithmic,angelopoulos2021gentle}.
+\end{proposition}
+Hidden trip-level factors (driver, payload, wind, air-conditioning use) make segment errors positively correlated. Calibrating on whole trips captures this correlation, whereas summing per-segment bounds would be either invalid or overly loose. Planned legs differ somewhat from calibration trips in length, so the guarantee is approximate for legs; we therefore verify it empirically (Sec.~\ref{sec:results}). Replacing $E_{\mathrm{leg}}$ by $q_\alpha \hat E_{\mathrm{leg}}$ turns \eqref{eq:cc} into a deterministic constraint.
+
+\textit{Mondrian calibration.} A pooled factor averages over a mix of vehicles: it is conservative for cars and too loose for two-wheelers, whose mass changes by about 50\% with a pillion. We therefore compute $q_\alpha^{(k)}$ separately for each vehicle class $k\in\{\text{car},\text{2W}\}$, so that the guarantee holds within each class~\cite{vovk2005algorithmic}.
+
+\subsection{Two-wheelers}
+Scooters are excluded from expressway segments, cruise at no more than 55--62\,km/h, carry no cabin HVAC load and charge through their on-board charger (1.5--2\,kW). At every highway waypoint they can also charge slowly (0.65--0.75\,kW) from an ordinary 15\,A socket, such as at a roadside dhaba or petrol pump, with no queue. The same label-setting algorithm applies, with the vehicle-specific charge points.
+
+\subsection{Risk-calibrated label-setting}
+A label at node $v$ stores the elapsed time $t$, cost $c$, leg-start SOC $s_0$ and predicted leg energy $\hat E_{\mathrm{leg}}$. Its \emph{safe SOC} is $s_0-q_\alpha \hat E_{\mathrm{leg}}/C$. Extending along a segment is allowed only if the safe SOC stays $\ge r$. At a hub, a label may branch into charging to targets $\{0.3,\dots,1.0\}$, which adds the Erlang-C wait for the arrival hour, the CC--CV charging time and the time-of-day energy cost, and resets the leg. Labels are pruned by Pareto dominance on (objective, safe SOC), and an A$^*$ lower bound orders the search (Alg.~\ref{alg:ls}). Energy predictions are time-dependent through hour-of-day traffic.
+
+\begin{algorithm}[t]
+\caption{Risk-calibrated label-setting}\label{alg:ls}
+\begin{algorithmic}[1]
+\State push $(J{=}0,v{=}o,s_0{=}s_{\mathrm{start}},\hat E_{\mathrm{leg}}{=}0)$
+\While{queue not empty}
+ \State pop label $\ell$ with least $J+\mathrm{LB}(v,d)$; \textbf{if} $v=d$ \textbf{return} $\ell$
+ \State \textbf{if} $\ell$ dominated at $v$ \textbf{continue}; store $\ell$
+ \State $\mathcal{O}\gets\{\ell\}\cup\{\text{charge}(\ell,\theta):\theta\in\Theta\}$ if $v\in H$
+ \For{$\ell'\in\mathcal{O}$, segment $e=(v,w)$}
+   \State $\hat E\gets \hat E_{\mathrm{leg}}+\hat E_e(\text{hour})$
+   \If{$s_0-q_\alpha \hat E/C\ge r$} push extended label at $w$ \EndIf
+ \EndFor
+\EndWhile
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Online adaptation}
+While driving, after $k$ segments with observed and predicted energy $O_k,\hat O_k$, we estimate the trip ratio by shrinkage, $\hat r=(O_k+\kappa\bar{e})/(\hat O_k+\kappa\bar{e})$ with $\bar e=\hat O_k/k$, and shrink the conformal margin with weight $w=k/(k+\kappa)$. At any hub, the vehicle tops up if the next planned stop is no longer reachable with margin $\hat r[1+(q_\alpha-1)(1-w)+0.06w]$.
+
+\subsection{Coverage and hub siting}
+Hubs are linked if one is reachable from the other on a full charge under $q_\alpha$ in both directions. City pairs in the same connected component are \emph{safely connected}. We greedily add the candidate hub location that most increases this share.
+
+\section{Experimental Setup}
+\textit{Network.} 43 cities on 57 national-highway and expressway corridors (including the ordinary highways parallel to expressways), split into segments of 45~km or less; \datanodes\ nodes, \datahubs\ hubs and \datanetworkkm~km of road. City coordinates and elevations are approximate public values. Road length is the great-circle distance times a road-class detour factor. Intermediate elevations and highway hubs are synthetic; hubs are placed more densely on the busiest corridors (Golden Quadrilateral, NH-44, NH-48).
+
+\textit{Ground-truth simulator.} The simulator adds hidden trip-level factors (aggressiveness, preferred speed, payload, tyre condition, AC usage, wind, temperature-forecast error), an hour-dependent traffic speed, and effects absent from the nominal model (motor-efficiency map, $I^2R$ losses, battery cooling above 35\,$^\circ$C). \datatrips\ trips (\datasegments\ segments) over eight vehicle profiles (five cars, three scooters) are generated; trips are split 60/20/20 for training, calibration and test.
+
+\textit{Baselines.} \emph{Original RF}: Random Forest~\cite{breiman2001rf} on distance, speed and temperature, as in the project's first version. \emph{Physics}, \emph{pure GBM} and \emph{hybrid} energy models. For planning: \emph{naive} (shortest distance, charge to 100\% when the next hub looks unreachable), \emph{deterministic} (Alg.~\ref{alg:ls} with $q{=}1$), \emph{risk-aware} ($\alpha\in\{0.2,0.1,0.05\}$) and \emph{risk-aware + online}.
+
+\textit{Protocol.} Cars: \nOD\ random city pairs (150--1300~km); scooters: \twnOD\ pairs (50--250~km). Each pair gets a random vehicle of the class, temperature, departure time and initial SOC. Each plan is executed \nSim\ times with the same random draws for every method. Comparisons use the pairs where every method produced a plan (\nCommonOD\ for cars, \twnCommonOD\ for scooters).
+
+\section{Results}\label{sec:results}
+\begin{table*}[t]
+\centering\caption{Energy models: trip MAPE / bias (\%) on test trips.}\label{tab:energy}
+\setlength{\tabcolsep}{8pt}
+\begin{tabular}{lcccc}\toprule
+Model & In-dist. & Unseen terrain & Unseen heat & Unseen vehicle\\\midrule
+Original RF & \tripMapelegacyrf & \unseenterrainMapelegacyrf\,/\,\unseenterrainBiaslegacyrf & \unseenheatMapelegacyrf\,/\,\unseenheatBiaslegacyrf & \unseenvehicleMapelegacyrf\,/\,\unseenvehicleBiaslegacyrf\\
+Physics & \tripMapephysics & \unseenterrainMapephysics\,/\,\unseenterrainBiasphysics & \unseenheatMapephysics\,/\,\unseenheatBiasphysics & \unseenvehicleMapephysics\,/\,\unseenvehicleBiasphysics\\
+Pure GBM & \tripMapegbm & \unseenterrainMapegbm\,/\,\unseenterrainBiasgbm & \unseenheatMapegbm\,/\,\unseenheatBiasgbm & \unseenvehicleMapegbm\,/\,\unseenvehicleBiasgbm\\
+Hybrid (ours) & \tripMapehybrid & \unseenterrainMapehybrid\,/\,\unseenterrainBiashybrid & \unseenheatMapehybrid\,/\,\unseenheatBiashybrid & \unseenvehicleMapehybrid\,/\,\unseenvehicleBiashybrid\\\bottomrule
+\end{tabular}
+\end{table*}
+
+\textit{Energy prediction (Table~\ref{tab:energy}, Fig.~\ref{fig:energy}).}
+\begin{itemize}
+  \item In distribution, physics, pure GBM and the hybrid have similar error (\tripMapephysics--\tripMapegbm\%), all far better than the original Random Forest (\tripMapelegacyrf\%). The hybrid removes the systematic under-prediction of the physics model.
+  \item Under distribution shift, the hybrid keeps the bias smallest for unseen terrain (\unseenterrainBiashybrid\%) and unseen vehicles (\unseenvehicleBiashybrid\%), while pure GBM drifts.
+  \item No model handles extreme heat beyond the training range (bias of about $-9$ to $-11$\%), because battery thermal management is missing from the nominal physics. This is a clear target for future physics terms.
+  \item Trip-level errors of about 9--12\% are dominated by hidden trip factors, especially payload for scooters; this is exactly the uncertainty the conformal layer must absorb.
+\end{itemize}
+
+\textit{Calibration (Fig.~\ref{fig:conformal}).} With a pooled factor, test coverage is \covTwenty, \covTen, \covFive\ and \covOne\% for targets 80, 90, 95 and 99\%. Split by class, pooling over-covers cars and under-covers scooters (\twcovPooledTwenty, \twcovPooledTen, \twcovPooledFive\%). Mondrian calibration restores the targets for both classes: cars \carcovMondrianTwenty, \carcovMondrianTen, \carcovMondrianFive\%; scooters \twcovMondrianTwenty, \twcovMondrianTen, \twcovMondrianFive\%.
+
+\begin{table*}[t]
+\centering\caption{Planning study, cars (\nCommonOD\ OD pairs $\times$ \nSim\ executions).}\label{tab:plan}
+\setlength{\tabcolsep}{8pt}
+\begin{tabular}{lccccc}\toprule
+Method & Plan & Stranded & $<$reserve & Time (h) & $\Delta t$\\\midrule
+Naive & \naiveplansuccess\% & \naivestrandingPct\% & \naivereserveviolationPct\% & \naivemeantimeh & \naivetimevsdeterministicPct\%\\
+Deterministic & \detplansuccess\% & \detstrandingPct\% & \detreserveviolationPct\% & \detmeantimeh & 0\\
+Risk $\alpha{=}0.2$ & \riskAplansuccess\% & \riskAstrandingPct\% & \riskAreserveviolationPct\% & \riskAmeantimeh & \riskAtimevsdeterministicPct\%\\
+Risk $\alpha{=}0.1$ & \riskBplansuccess\% & \riskBstrandingPct\% & \riskBreserveviolationPct\% & \riskBmeantimeh & \riskBtimevsdeterministicPct\%\\
+Risk $\alpha{=}0.05$ & \riskCplansuccess\% & \riskCstrandingPct\% & \riskCreserveviolationPct\% & \riskCmeantimeh & \riskCtimevsdeterministicPct\%\\
+Risk 0.2 + online & \adaptplansuccess\% & \adaptstrandingPct\% & \adaptreserveviolationPct\% & \adaptmeantimeh & \adapttimevsdeterministicPct\%\\\bottomrule
+\end{tabular}
+\end{table*}
+
+\textit{Planning (Table~\ref{tab:plan}, Fig.~\ref{fig:tradeoff}).}
+\begin{itemize}
+  \item Treating predictions as exact is unsafe: the deterministic optimum strands the vehicle in \detstrandingPct\% of executions and breaches the reserve in \detreserveviolationPct\%.
+  \item The naive strategy is both slower and less safe.
+  \item Reserve-violation rates of the risk-aware plans track $\alpha$, empirically validating the chance constraint for legs.
+  \item Online adaptation nearly matches the safety of $\alpha{=}0.05$ (\adaptstrandingPct\% vs.\ \riskCstrandingPct\% stranded) with less extra time (\adapttimevsdeterministicPct\% vs.\ \riskCtimevsdeterministicPct\%), because the margin shrinks as the trip reveals its consumption.
+\end{itemize}
+
+\begin{table*}[t]
+\centering\caption{Planning study, electric scooters (\twnCommonOD\ OD pairs, 50--250 km, $\times$ \nSim\ executions).}\label{tab:plan2w}
+\setlength{\tabcolsep}{8pt}
+\begin{tabular}{lccccc}\toprule
+Method & Plan & Stranded & $<$reserve & Time (h) & $\Delta t$\\\midrule
+Naive & \twnaiveplansuccess\% & \twnaivestrandingPct\% & \twnaivereserveviolationPct\% & \twnaivemeantimeh & \twnaivetimevsdeterministicPct\%\\
+Deterministic & \twdetplansuccess\% & \twdetstrandingPct\% & \twdetreserveviolationPct\% & \twdetmeantimeh & 0\\
+Risk $\alpha{=}0.2$ & \twriskAplansuccess\% & \twriskAstrandingPct\% & \twriskAreserveviolationPct\% & \twriskAmeantimeh & \twriskAtimevsdeterministicPct\%\\
+Risk $\alpha{=}0.1$ & \twriskBplansuccess\% & \twriskBstrandingPct\% & \twriskBreserveviolationPct\% & \twriskBmeantimeh & \twriskBtimevsdeterministicPct\%\\
+Risk $\alpha{=}0.05$ & \twriskCplansuccess\% & \twriskCstrandingPct\% & \twriskCreserveviolationPct\% & \twriskCmeantimeh & \twriskCtimevsdeterministicPct\%\\
+Risk 0.2 + online & \twadaptplansuccess\% & \twadaptstrandingPct\% & \twadaptreserveviolationPct\% & \twadaptmeantimeh & \twadapttimevsdeterministicPct\%\\\bottomrule
+\end{tabular}
+\end{table*}
+
+\textit{Two-wheelers (Table~\ref{tab:plan2w}).} Scooter consumption is harder to predict, so deterministic plans strand \twdetstrandingPct\% of trips. The risk-aware planner with Mondrian calibration brings this down to \twriskCstrandingPct\% at $\alpha{=}0.05$, at a larger time cost (\twriskCtimevsdeterministicPct\%) because socket charging is slow. Online adaptation gives \twadaptstrandingPct\% at only \twadapttimevsdeterministicPct\%.
+
+\textit{Charging deserts (Figs.~\ref{fig:coverage},~\ref{fig:siting}).} Mid- and large-battery cars are safely connected across all city pairs. A 24-kWh car is safely connected for \covtiagoFive\% of pairs at $\alpha{=}0.05$. With socket charging, a 3.7-kWh scooter reaches \covolaproFive\% of pairs, but a 2.6-kWh scooter only \covatherFive\%, because some hilly 45-km segments exceed its 95\%-safe range. Greedy siting of \sitingtiagoN\ new hubs raises this to \sitingtiagoAfter\%, which points to concrete highway locations for investment.
+
+\begin{figure}[t]\centering\includegraphics[width=\columnwidth]{figures/fig_energy_models.pdf}\caption{Energy models under distribution shift.}\label{fig:energy}\end{figure}
+\begin{figure}[t]\centering\includegraphics[width=0.75\columnwidth]{figures/fig_conformal.pdf}\caption{Trip-level conformal calibration on test trips.}\label{fig:conformal}\end{figure}
+\begin{figure}[t]\centering\includegraphics[width=\columnwidth]{figures/fig_tradeoff.pdf}\caption{Safety vs.\ travel time of each planning method.}\label{fig:tradeoff}\end{figure}
+\begin{figure}[t]\centering\includegraphics[width=\columnwidth]{figures/fig_example_plan.pdf}\caption{Example: SOC profile with the conformal safety band and the risk-aware route.}\label{fig:example}\end{figure}
+\begin{figure}[t]\centering\includegraphics[width=0.85\columnwidth]{figures/fig_coverage.pdf}\caption{Share of city pairs safely connected by vehicle and risk level.}\label{fig:coverage}\end{figure}
+\begin{figure}[t]\centering\includegraphics[width=0.9\columnwidth]{figures/fig_network_siting.pdf}\caption{Network, existing hubs and greedily proposed new hubs.}\label{fig:siting}\end{figure}
+
+\section{Limitations and Future Work}
+\begin{itemize}
+  \item The network geometry is approximate, and the highway hubs, elevations and driving data are synthetic. The results therefore demonstrate the method, not field performance.
+  \item Validation on real data is the next step: OpenStreetMap roads with SRTM elevation, a public charger registry, and naturalistic consumption logs such as VED~\cite{oh2022ved}.
+  \item Calibration assumes exchangeable trips and is approximate for legs of different lengths; conditional or Mondrian conformal variants by leg length and climate are natural extensions.
+  \item Scooter socket availability, payload and speed choices are modelled coarsely; choosing an eco speed is a natural extension. Waiting times use steady-state queues and ignore the planner's own effect on demand. Fleet-level coordination and grid limits are future work.
+\end{itemize}
+
+\section{Conclusion}
+Calibrated uncertainty changes what an optimal EV route looks like. Combining a physics-informed energy model with trip-level conformal calibration lets a planner control the probability of running low, at a modest and tunable time cost. Online adaptation recovers part of that cost. The same machinery identifies where new charging hubs matter most.
+
+\IfFileExists{IEEEtran.bst}{\bibliographystyle{IEEEtran}}{\bibliographystyle{plain}}
+\bibliography{references}
+\end{document}

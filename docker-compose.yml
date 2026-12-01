@@ -1,0 +1,23 @@
+# Production-style stack: EVRoute + a self-hosted OSRM router (the public OSRM demo server is not for commercial use).
+# 1) download an OSM extract, e.g. europe-latest.osm.pbf (or a country) from download.geofabrik.de into ./osrm
+# 2) docker run -t -v "$PWD/osrm:/data" ghcr.io/project-osrm/osrm-backend osrm-extract -p /opt/car.lua /data/europe-latest.osm.pbf
+#    docker run -t -v "$PWD/osrm:/data" ghcr.io/project-osrm/osrm-backend osrm-partition /data/europe-latest.osrm
+#    docker run -t -v "$PWD/osrm:/data" ghcr.io/project-osrm/osrm-backend osrm-customize /data/europe-latest.osrm
+# 3) cp .env.example .env  (add your Open Charge Map key, Open-Meteo commercial key)   4) docker compose up -d
+services:
+  evroute:
+    build: .
+    ports: ["8000:8000"]
+    env_file: .env
+    environment:
+      EVROUTE_OSRM_URL: http://osrm:5000
+    volumes: ["evroute-data:/data"]
+    depends_on: [osrm]
+    restart: unless-stopped
+  osrm:
+    image: ghcr.io/project-osrm/osrm-backend
+    command: osrm-routed --algorithm mld /data/europe-latest.osrm
+    volumes: ["./osrm:/data"]
+    restart: unless-stopped
+volumes:
+  evroute-data:

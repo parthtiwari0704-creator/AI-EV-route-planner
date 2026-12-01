@@ -1,0 +1,9 @@
+{
+  "name": "EVRoute — EV trip & fleet planner",
+  "short_name": "EVRoute",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f2f4f7",
+  "theme_color": "#0c1b2a",
+  "icons": [{"src": "/static/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable"}]
+}

@@ -71,8 +71,33 @@ MAJOR = {("Delhi", "Gurugram"), ("Gurugram", "Jaipur"), ("Jaipur", "Ajmer"), ("A
          ("Panipat", "Karnal"), ("Karnal", "Ambala"), ("Ambala", "Chandigarh"), ("Noida", "Agra"), ("Agra", "Lucknow"),
          ("Delhi", "Meerut"), ("Kanpur", "Lucknow"), ("Kanpur", "Prayagraj"), ("Prayagraj", "Varanasi")}
 PARALLEL = {("Mumbai", "Pune"), ("Ahmedabad", "Vadodara")}
-DETOUR = {"expressway": 1.12, "nh": 1.22, "urban": 1.30, "hill": 1.60}
-FREE_SPEED = {"expressway": 95.0, "nh": 75.0, "urban": 35.0, "hill": 32.0}
+DETOUR = {"expressway": 1.12, "nh": 1.22, "urban": 1.30, "hill": 1.60,
+          "motorway": 1.18, "trunk": 1.25, "shuttle": 1.0}
+# effective free-flow speeds (km/h); `shuttle` includes check-in and loading (Channel Tunnel ≈ 1.2 h for 44 km)
+FREE_SPEED = {"expressway": 95.0, "nh": 75.0, "urban": 35.0, "hill": 32.0,
+              "motorway": 112.0, "trunk": 82.0, "shuttle": 37.0}
+
+
+@dataclass(frozen=True)
+class RegionSpec:
+    key: str
+    name: str
+    currency: str            # ISO code
+    symbol: str
+    value_of_time: float     # per hour, in local currency
+    socket_price: float      # per kWh for portable-charger top-ups
+    tod: str = "india"       # tariff profile
+
+    def tod_multiplier(self, hour: float) -> float:
+        h = hour % 24
+        if self.tod == "india":   # illustrative: +20 % evening peak, −15 % at night
+            return 1.2 if 18 <= h < 23 else (0.85 if h < 6 else 1.0)
+        # Europe: most motorway CPOs charge flat per-kWh prices; a few apply a mild peak surcharge
+        return 1.05 if 17 <= h < 20 else 1.0
+
+
+REGIONS = {"in": RegionSpec("in", "India", "INR", "₹", 300.0, 10.0, "india"),
+           "eu": RegionSpec("eu", "Europe", "EUR", "€", 20.0, 0.35, "eu")}
 
 
 def haversine_km(lat1, lon1, lat2, lon2):
@@ -119,6 +144,9 @@ class Network:
     nodes: list[Node]
     segs: list[Segment]
     adj: dict[int, list[int]] = field(default_factory=dict)   # node -> segment indices (directed)
+    region: RegionSpec = field(default_factory=lambda: REGIONS["in"])
+    country: dict[int, str] = field(default_factory=dict)     # node -> ISO country code (Europe)
+    scenario: str = "current"
 
     def city(self, name: str) -> int:
         for n in self.nodes:
@@ -133,6 +161,19 @@ class Network:
     def stations_df(self) -> pd.DataFrame:
         return pd.DataFrame([{"id": n.id, "name": n.name, "lat": n.lat, "lon": n.lon, "power_kw": n.hub.power_kw,
                               "ports": n.hub.ports, "price_rs_kwh": n.hub.price_rs_kwh} for n in self.nodes if n.hub])
+
+    def tod(self, hour: float) -> float:
+        return self.region.tod_multiplier(hour)
+
+    def nearest_node(self, lat: float, lon: float, cities_only: bool = False) -> int:
+        best, bd = -1, float("inf")
+        for n in self.nodes:
+            if cities_only and not n.is_city:
+                continue
+            d = haversine_km(lat, lon, n.lat, n.lon)
+            if d < bd:
+                best, bd = n.id, d
+        return best
 
 
 def build_network(seed: int = 7, hub_prob: float = 0.35, max_seg_km: float = 45.0) -> Network:
@@ -184,6 +225,13 @@ def build_network(seed: int = 7, hub_prob: float = 0.35, max_seg_km: float = 45.
 SOCKET_PRICE_RS_KWH = 10.0
 
 
+def finalize(nodes: list[Node], segs: list[Segment], **kw) -> Network:
+    adj: dict[int, list[int]] = {n.id: [] for n in nodes}
+    for i, s in enumerate(segs):
+        adj[s.a].append(i)
+    return Network(nodes, segs, adj, **kw)
+
+
 def charge_point(node: Node, veh) -> Hub | None:
     """Where a given vehicle can charge at this node.
 
@@ -192,7 +240,7 @@ def charge_point(node: Node, veh) -> Hub | None:
     portable charger — how intercity scooter trips are actually done in India."""
     if node.hub is not None:
         return node.hub
-    if getattr(veh, "portable_kw", 0) > 0:
+    if getattr(veh, "portable_kw", 0) > 0 and veh.region == "in":
         return Hub(power_kw=veh.portable_kw, ports=1, price_rs_kwh=SOCKET_PRICE_RS_KWH, busy=0.0)
     return None
 

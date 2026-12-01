@@ -27,7 +27,7 @@ import pandas as pd
 from .energy_model import EnergyModel
 from .network import Network, charge_point, haversine_km
 from .physics import charge_time_h
-from .queueing import STOP_OVERHEAD_H, expected_wait_h, tod_multiplier
+from .queueing import STOP_OVERHEAD_H, expected_wait_h
 from .simulator import allowed, features, planned_speed
 from .vehicles import Vehicle
 
@@ -90,13 +90,18 @@ class EnergyOracle:
 
 def _lb_hours(net, a, b):
     na, nb = net.nodes[a], net.nodes[b]
-    return haversine_km(na.lat, na.lon, nb.lat, nb.lon) / 100.0
+    return haversine_km(na.lat, na.lon, nb.lat, nb.lon) / 130.0  # admissible for 112 km/h motorways
 
 
 def plan_route(net: Network, oracle: EnergyOracle, origin: int, dest: int, soc_start: float, depart_hour: float,
-               q: float = 1.0, reserve: float = 0.10, value_of_time_rs: float = 300.0, max_labels: int = 10,
-               method: str = "risk_aware") -> Plan:
+               q: float = 1.0, reserve: float = 0.10, value_of_time_rs: float | None = None, max_labels: int = 10,
+               method: str = "risk_aware", stop_penalty_h: float = 0.0) -> Plan:
+    """`stop_penalty_h` adds a comfort cost per charging stop to the objective only (not to the
+    reported time): the consumer app uses ~0.3 h so plans prefer fewer, longer stops. The research
+    experiments use 0."""
     C = oracle.veh.battery_kwh
+    if value_of_time_rs is None:
+        value_of_time_rs = net.region.value_of_time
     cnt = itertools.count()
     # label: (J, tie, node, t, cost, soc0, e_leg, parent, action)
     start = (0.0, next(cnt), origin, 0.0, 0.0, soc_start, 0.0, None, None)
@@ -135,11 +140,11 @@ def plan_route(net: Network, oracle: EnergyOracle, origin: int, dest: int, soc_s
             for tgt in TARGETS:
                 if tgt <= soc_mean + 0.05:
                     continue
-                ch = charge_time_h(max(soc_mean, 0.0), tgt, hub.power_kw, oracle.veh)
+                ch = charge_time_h(max(soc_mean, 0.0), tgt, hub.power_kw, oracle.veh, temp_c=oracle.temp)
                 kwh = (tgt - max(soc_mean, 0.0)) * C / 0.93
-                price = kwh * hub.price_rs_kwh * tod_multiplier(hour + wait)
+                price = kwh * hub.price_rs_kwh * net.tod(hour + wait)
                 t2, c2 = t + wait + ch, cost + price
-                J2 = t2 + c2 / value_of_time_rs
+                J2 = J + wait + ch + price / value_of_time_rs + stop_penalty_h
                 new = (J2, next(cnt), node, t2, c2, float(tgt), 0.0, lab,
                        ("charge", node, float(max(soc_mean, 0.0)), float(tgt), wait, ch, price, hour))
                 options.append((new, 1.0))
@@ -158,7 +163,7 @@ def plan_route(net: Network, oracle: EnergyOracle, origin: int, dest: int, soc_s
                 if s0 - q * e1 / C < reserve:
                     continue
                 t1 = t0 + dt
-                J1 = t1 + c0 / value_of_time_rs
+                J1 = J0 + dt
                 lab1 = (J1, next(cnt), s.b, t1, c0, s0, e1, opt, ("drive", si))
                 created += 1
                 if not dominated(s.b, J1, s0 - q * e1 / C):
@@ -231,7 +236,7 @@ def shortest_path(net: Network, origin: int, dest: int, veh: Vehicle | None = No
 
 
 def plan_naive(net: Network, oracle: EnergyOracle, origin: int, dest: int, soc_start: float, depart_hour: float,
-               reserve: float = 0.10, value_of_time_rs: float = 300.0) -> Plan:
+               reserve: float = 0.10, value_of_time_rs: float | None = None) -> Plan:
     segs = shortest_path(net, origin, dest, oracle.veh)
     C = oracle.veh.battery_kwh
     p = Plan("naive", True, segs=segs, q=1.0)
@@ -251,8 +256,8 @@ def plan_naive(net: Network, oracle: EnergyOracle, origin: int, dest: int, soc_s
             j += 1
         if hub is not None and k > 0 and soc - need / C < reserve:
             wait = expected_wait_h(hub, hour) + STOP_OVERHEAD_H
-            ch = charge_time_h(soc, 1.0, hub.power_kw, oracle.veh)
-            price = (1.0 - soc) * C / 0.93 * hub.price_rs_kwh * tod_multiplier(hour + wait)
+            ch = charge_time_h(soc, 1.0, hub.power_kw, oracle.veh, temp_c=oracle.temp)
+            price = (1.0 - soc) * C / 0.93 * hub.price_rs_kwh * net.tod(hour + wait)
             p.stops.append(Stop(node, soc, 1.0, wait, ch, price, hour))
             t += wait + ch; cost += price; soc = 1.0
             p.soc_profile.append((km, soc, soc))

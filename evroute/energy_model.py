@@ -21,16 +21,19 @@ from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegresso
 from .physics import nominal_energy_kwh
 from .vehicles import VEHICLES
 
-ML_FEATURES = ["km", "speed", "gain", "loss", "grade_up", "grade_down", "temp", "alt", "road", "hour", "mass", "cda", "crr", "eta"]
-HYB_FEATURES = ["speed", "grade_up", "grade_down", "temp", "alt", "road", "hour", "mass", "cda", "crr", "eta", "phys_per_km"]
+ML_FEATURES = ["km", "speed", "gain", "loss", "grade_up", "grade_down", "temp", "alt", "road", "hour", "mass", "cda", "crr",
+               "eta", "hp"]
+HYB_FEATURES = ["speed", "grade_up", "grade_down", "temp", "alt", "road", "hour", "mass", "cda", "crr", "eta", "hp",
+                "phys_per_km"]
 
 
 def physics_kwh(df: pd.DataFrame) -> np.ndarray:
     out = np.empty(len(df))
     for key, idx in df.groupby("veh").indices.items():
         g = df.iloc[idx]
+        pay = g.payload.values if "payload" in g else None
         out[idx] = nominal_energy_kwh(VEHICLES[key], g.km.values, g.speed.values, g.gain.values, g.loss.values,
-                                      g.temp.values, g.road_name.values, None, g.alt.values)
+                                      g.temp.values, g.road_name.values, pay, g.alt.values)
     return out
 
 
@@ -98,24 +101,49 @@ MODELS = {c.name: c for c in (LegacyRF, Physics, PureGBM, Hybrid)}
 
 
 # ---------------------------------------------------------------- conformal calibration
-class Conformal:
-    """Trip-level split conformal calibration, Mondrian by vehicle class.
+def temp_band(temp_fc: float) -> str:
+    """Forecast-temperature band used as a Mondrian taxonomy (known BEFORE the trip)."""
+    return "cold" if temp_fc < 3 else ("hot" if temp_fc > 30 else "mild")
 
-    Cars and two-wheelers have very different error structures (a pillion passenger changes a
-    scooter's mass by ~50 %), so the calibration ratios are kept separately per class; the
-    guarantee then holds within each class rather than only on average over the mix."""
+
+MIN_GROUP = 30
+
+
+class Conformal:
+    """Trip-level split conformal calibration with a Mondrian (group-conditional) taxonomy.
+
+    Groups are defined by quantities the planner knows before departure:
+      * vehicle class  — cars, vans and two-wheelers have very different error structures
+        (a pillion passenger changes a scooter's mass by ~50 %, a van's load varies 150–1100 kg);
+      * forecast-temperature band — winter adds hidden effects (slush, pack temperature,
+        heating habits) that widen the error distribution.
+    The guarantee then holds within each (class, band) group rather than only on average over
+    the mix. Groups with fewer than 30 calibration trips fall back to the class, then to the
+    pooled ratios."""
 
     def __init__(self, model: EnergyModel):
         self.model = model
         self.by_kind: dict[str, np.ndarray] = {}
+        self.by_group: dict[str, np.ndarray] = {}
+
+    @staticmethod
+    def trip_table(model, cal: pd.DataFrame) -> pd.DataFrame:
+        p = model.predict(cal)
+        d = cal.assign(p=p, kind=cal.veh.map(lambda k: VEHICLES[k].kind))
+        g = d.groupby("trip").agg(energy=("energy", "sum"), p=("p", "sum"), kind=("kind", "first"),
+                                  temp=("temp", "first"))
+        g["band"] = g.temp.map(temp_band)
+        g["r"] = g.energy / g.p
+        return g
 
     def calibrate(self, cal: pd.DataFrame):
-        p = self.model.predict(cal)
-        d = cal.assign(p=p, kind=cal.veh.map(lambda k: VEHICLES[k].kind))
-        g = d.groupby("trip").agg(energy=("energy", "sum"), p=("p", "sum"), kind=("kind", "first"))
-        r = g.energy / g.p
+        return self.calibrate_table(self.trip_table(self.model, cal))
+
+    def calibrate_table(self, g: pd.DataFrame):
+        r = g.r
         self.ratios = np.sort(r.values)
         self.by_kind = {k: np.sort(r[g.kind == k].values) for k in g.kind.unique()}
+        self.by_group = {f"{k}|{b}": np.sort(x.r.values) for (k, b), x in g.groupby(["kind", "band"])}
         return self
 
     @staticmethod
@@ -124,9 +152,21 @@ class Conformal:
         k = min(n - 1, int(np.ceil((n + 1) * (1 - alpha))) - 1)
         return float(ratios[max(k, 0)])
 
-    def factor(self, alpha: float, kind: str | None = None) -> float:
+    def factor(self, alpha: float, kind: str | None = None, temp: float | None = None) -> float:
+        """q_α for a trip. kind=None → pooled; temp=None → class-conditional only."""
+        if kind and temp is not None:
+            r = self.by_group.get(f"{kind}|{temp_band(temp)}")
+            if r is not None and len(r) >= MIN_GROUP:
+                return self._q(r, alpha)
         r = self.by_kind.get(kind) if kind else None
-        return self._q(r if r is not None and len(r) >= 30 else self.ratios, alpha)
+        return self._q(r if r is not None and len(r) >= MIN_GROUP else self.ratios, alpha)
+
+    def state(self) -> dict:
+        return {"ratios": self.ratios, "by_kind": self.by_kind, "by_group": self.by_group}
+
+    def load_state(self, d: dict):
+        self.ratios, self.by_kind, self.by_group = d["ratios"], d.get("by_kind", {}), d.get("by_group", {})
+        return self
 
 
 # ---------------------------------------------------------------- evaluation

@@ -1,0 +1,51 @@
+\documentclass[10.5pt]{article}
+\usepackage[a4paper,margin=1.7cm]{geometry}
+\usepackage[T1]{fontenc}\usepackage{lmodern}\usepackage{enumitem}\usepackage{hyperref}\usepackage{xcolor}
+\setlist{nosep,leftmargin=1.2em}\setlength{\parindent}{0pt}\setlength{\parskip}{4pt}\pagestyle{empty}
+\begin{document}
+{\Large\bfseries Summary of work — Parth Tiwari}\\[2pt]
+B.Tech CSE (AI \& Analytics), MIT School of Computing, MIT ADT University, Pune (2026) \;·\; parthtiwari0704@gmail.com \;·\; +91 8700407783\\
+Prepared for Prof.\ B.\,K.\ Panigrahi, Department of Electrical Engineering, IIT Delhi
+
+\textbf{Purpose.} This page summarises the EV research software I have built on my own initiative, to support discussion of my work in your group and, if you consider it appropriate, a letter of recommendation. Everything below is my own work. The results come from simulation and have not yet been validated on real data.
+
+\textbf{Project: EVRoute — risk-calibrated EV route, charging and fleet planning (India and Europe)}\\
+Code: \url{https://github.com/parthtiwari0704-creator/AI-EV-route-planner} (Python, about 4\,500 lines; 21 automated tests)
+
+\textbf{Technical contributions}
+\begin{itemize}
+\item \textbf{Physics-informed energy model.} Gradient boosting learns the residual of a longitudinal vehicle-dynamics model with heat-pump/resistive heating, cold-battery capacity and cold DC-charging derate, as well as tropical heat. Under distribution shift, for example vans unseen in training, its bias is $-2.2$\% versus $-42.5$\% for pure ML. Trained on India and applied to Europe, it is $-1.1$\% versus $-26.8$\%.
+\item \textbf{Trip-level Mondrian conformal calibration} by vehicle class $\times$ forecast-temperature band, which gives a distribution-free safety factor for a user-chosen risk $\alpha$. It raises worst-group coverage at the 95\% target from 85.7\% to 92.7\%.
+\item \textbf{Risk-calibrated label-setting optimiser} over route, charging stations and charge amounts, with a CC--CV charging curve, Erlang-C queueing and tariffs, plus an online adaptation rule.
+\item \textbf{Pan-European case study} (78 cities, 24 countries, today vs.\ the EU AFIR regulation, winter vs.\ summer). Winter stranding falls from 20.6\% for deterministic plans to 0.46\% at about 4.5\% extra travel time. On Indian highways, car stranding falls from 6.6\% to 0.2\% and scooter stranding from 17.3\% to 2.2\%.
+\item \textbf{Cross-market transfer.} The model's calibration does not transfer from India to Europe (87\% coverage at a 95\% target), but 25 local trips restore it.
+\item \textbf{Deployable system.} A web/mobile app for drivers and fleets with live roads, chargers and weather (OSRM, Open Charge Map, Open-Meteo); an optimal fleet dispatcher (Hungarian assignment under the risk constraint); and a REST API with accounts, API keys and GDPR data export/erasure, packaged with Docker.
+\end{itemize}
+
+\textbf{Outputs}
+\begin{itemize}
+\item Two paper drafts (IEEE format), one international (Europe + India) and one India-focused. All numbers are generated reproducibly from code. Not yet submitted: real-data validation and reference checking are pending.
+\item Companion prototypes in power and energy systems:
+  \begin{itemize}
+  \item \emph{GridShield}: false-data-injection detection on IEEE 14/30-bus systems, using WLS state estimation, a $\chi^2$/largest-normalised-residual test, graph signal processing, an autoencoder and PMU placement;
+  \item \emph{EVPulse}: battery SOC/SOH estimation with an adaptive EKF and charging-demand forecasting with smart charging;
+  \item \emph{LabMind}: an LLM-based lab assistant.
+  \end{itemize}
+\end{itemize}
+
+\textbf{Background}
+\begin{itemize}
+\item Six-month AI internship at Thales (Jan--Jun 2026).
+\item Six certifications issued by Anthropic.
+\end{itemize}
+
+\textbf{What I would like to do next, with your guidance}
+\begin{itemize}
+\item Validate the energy model and calibration on real driving and charger data for one Indian and one European corridor.
+\item Extend the work to grid-aware smart charging with your group.
+\item Prepare the paper for peer review, with authorship and affiliation as you consider appropriate.
+\end{itemize}
+
+\vfill
+{\small Note: this is a factual summary prepared by the student. The professor's own assessment and wording are what a letter of recommendation should contain.}
+\end{document}

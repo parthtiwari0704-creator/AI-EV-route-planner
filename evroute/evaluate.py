@@ -19,8 +19,8 @@ from .energy_model import Conformal, Hybrid, evaluate_models, split_trips
 from .network import Network, charge_point
 from .physics import charge_time_h
 from .planner import EnergyOracle, Plan, plan_naive, plan_route, shortest_path
-from .queueing import STOP_OVERHEAD_H, expected_wait_h, tod_multiplier
-from .simulator import TripContext, climate_temp, true_segment_energy
+from .queueing import STOP_OVERHEAD_H, expected_wait_h
+from .simulator import TripContext, climate_temp, trip_zone, true_segment_energy
 from .vehicles import VEHICLES
 
 
@@ -62,8 +62,8 @@ def execute(net: Network, plan: Plan, oracle: EnergyOracle, soc_start: float, de
                 target = max(target or 0.0, min(1.0, need + 0.03))
         if target is not None and hub is not None and soc < target - 1e-6:
             wait = expected_wait_h(hub, hour) + STOP_OVERHEAD_H
-            ch = charge_time_h(max(soc, 0.0), target, hub.power_kw, veh)
-            cost += (target - soc) * C / 0.93 * hub.price_rs_kwh * tod_multiplier(hour + wait)
+            ch = charge_time_h(max(soc, 0.0), target, hub.power_kw, veh, temp_c=ctx.temp_c)
+            cost += (target - soc) * C / 0.93 * hub.price_rs_kwh * net.tod(hour + wait)
             t += wait + ch
             soc = target
             n_stops += 1
@@ -94,31 +94,37 @@ def _od_pairs(net, rng, n, lo=150, hi=1300):
 
 def planning_study(net, model, conf: Conformal, n_od: int = 50, n_sim: int = 40, seed: int = 1,
                    vehicles=("nexon", "zsev", "atto"), alphas=(0.2, 0.1, 0.05), log=print,
-                   km_range=(150, 1300)) -> dict:
+                   km_range=(150, 1300), season: str = "any", od_list=None, conditional: bool = True,
+                   common_excludes=()) -> dict:
+    """`od_list` fixes the OD pairs (used to compare scenarios on identical trips);
+    `conditional` uses the Mondrian (class × temperature-band) factor, else class-only."""
     rng = np.random.default_rng(seed)
-    ods = _od_pairs(net, rng, n_od, *km_range)
+    ods = od_list if od_list is not None else _od_pairs(net, rng, n_od, *km_range)
     rows = []
     t0 = time.time()
+    reg = net.region.key
     for i, (a, b, km) in enumerate(ods):
         veh = VEHICLES[str(rng.choice(vehicles))]
-        temp = climate_temp(rng)
+        temp = climate_temp(rng, region=reg, zone=trip_zone(net, a), season=season)
         hour = float(rng.uniform(5, 10))
         soc0 = float(rng.uniform(0.75, 1.0))
         oracle = EnergyOracle(net, model, veh, temp)
         kind = veh.kind
+        tq = temp if conditional else None
         plans = {"naive": plan_naive(net, oracle, a, b, soc0, hour),
                  "deterministic": plan_route(net, oracle, a, b, soc0, hour, q=1.0, method="deterministic")}
         for al in alphas:
-            plans[f"risk_{al}"] = plan_route(net, oracle, a, b, soc0, hour, q=conf.factor(al, kind), method=f"risk_{al}")
+            plans[f"risk_{al}"] = plan_route(net, oracle, a, b, soc0, hour, q=conf.factor(al, kind, tq), method=f"risk_{al}")
         plans["risk_0.2+adaptive"] = plans[f"risk_{alphas[0]}"]
         for name, p in plans.items():
             base = {"od": i, "origin": net.nodes[a].name, "dest": net.nodes[b].name, "km_sp": km, "veh": veh.key,
+                    "temp": temp,
                     "method": name, "plan_ok": p.feasible and len(p.segs) > 0, "plan_h": p.total_h, "plan_stops": len(p.stops)}
             if not base["plan_ok"]:
                 rows.append({**base, "sim": -1})
                 continue
             adaptive = name.endswith("adaptive")
-            q = conf.factor(alphas[0], kind) if adaptive else 1.0
+            q = conf.factor(alphas[0], kind, tq) if adaptive else 1.0
             srng = np.random.default_rng(10_000 * seed + i)  # SAME real-world draws for every method
             for s in range(n_sim):
                 r = execute(net, p, oracle, soc0, hour, srng, adaptive=adaptive, q=q)
@@ -128,7 +134,7 @@ def planning_study(net, model, conf: Conformal, n_od: int = 50, n_sim: int = 40,
     df = pd.DataFrame(rows)
     sims = df[df.sim >= 0]
     # compare on OD pairs where EVERY method produced a plan
-    ok_all = df.groupby("od").plan_ok.all()
+    ok_all = df[~df.method.isin(common_excludes)].groupby("od").plan_ok.all()
     common = sims[sims.od.isin(ok_all[ok_all].index)]
     summ = {}
     order = ["naive", "deterministic"] + [f"risk_{a}" for a in alphas] + ["risk_0.2+adaptive"]
@@ -137,6 +143,7 @@ def planning_study(net, model, conf: Conformal, n_od: int = 50, n_sim: int = 40,
         dall = df[(df.method == m)].drop_duplicates("od")
         summ[m] = {"plan_success": float(dall.plan_ok.mean()), "stranding_pct": float(100 * d.stranded.mean()),
                    "mean_time_h": float(d.time_h.mean()), "mean_cost_rs": float(d.cost.mean()),
+                   "plan_success_pct_all": float(100 * dall.plan_ok.mean()),
                    "mean_stops": float(d.stops.mean()), "p5_min_soc": float(np.nanpercentile(d.min_soc, 5)),
                    "reserve_violation_pct": float(100 * (d.min_soc < 0.10 - 1e-9).mean())}
     base_t = summ["deterministic"]["mean_time_h"]
@@ -194,18 +201,18 @@ def coverage(net, oracle, q, extra_hubs=()):
 
 
 def coverage_study(net, model, conf, vehicles=("ather", "olapro", "iqube", "tiago", "nexon", "zsev", "atto", "ioniq"),
-                   alphas=(None, 0.2, 0.05, 0.01), temp=32.0, n_new_hubs: int = 5) -> dict:
+                   alphas=(None, 0.2, 0.05, 0.01), temp=32.0, n_new_hubs: int = 5,
+                   siting_vehicles=("nexon", "tiago", "ather")) -> dict:
     rows = []
     for v in vehicles:
         o = EnergyOracle(net, model, VEHICLES[v], temp)
         for a in alphas:
-            q = 1.0 if a is None else conf.factor(a, VEHICLES[v].kind)
+            q = 1.0 if a is None else conf.factor(a, VEHICLES[v].kind, temp)
             rows.append({"vehicle": v, "alpha": "median" if a is None else a, "coverage": coverage(net, o, q)})
-    # greedy siting of new hubs (α = 0.05) for the two smallest-battery cars
     siting = {}
-    for vk in ("nexon", "tiago", "ather"):
+    for vk in siting_vehicles:
         o = EnergyOracle(net, model, VEHICLES[vk], temp)
-        q = conf.factor(0.05, VEHICLES[vk].kind)
+        q = conf.factor(0.05, VEHICLES[vk].kind, temp)
         cand = [n.id for n in net.nodes if n.hub is None]
         chosen, base = [], coverage(net, o, q)
         trace = [{"added": None, "coverage": base}]

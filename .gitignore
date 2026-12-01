@@ -9,3 +9,8 @@ paper/*.bbl
 paper/*.blg
 paper/*.fls
 paper/*.fdb_latexmk
+.env
+artifacts/*.sqlite*
+*.sqlite-wal
+*.sqlite-shm
+osrm/

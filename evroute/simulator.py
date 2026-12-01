@@ -11,6 +11,9 @@ segment-level
 physics the nominal model omits
   motor efficiency map (efficiency falls at very low and very high speed), battery I²R losses
   that grow with power, battery thermal management above 35 °C, temperature-forecast error
+winter (Europe) — hidden from the planner
+  wet / slushy roads below +3 °C (rolling resistance ×1.1–1.5), vehicle-specific cold-capacity
+  loss, cabin-heating habit, battery heating that depends on the (unknown) pack temperature
 
 The same simulator generates the training data for the energy models and executes planned
 routes in the Monte Carlo evaluation.
@@ -23,10 +26,10 @@ import numpy as np
 import pandas as pd
 
 from .network import FREE_SPEED, Network
-from .physics import G, J_PER_KWH, STOPS_PER_KM, air_density, hvac_kw
+from .physics import G, J_PER_KWH, STOPS_PER_KM, air_density, battery_heat_kw, hvac_kw
 from .vehicles import VEHICLES, Vehicle
 
-ROAD_CODE = {"expressway": 0, "nh": 1, "urban": 2, "hill": 3}
+ROAD_CODE = {"expressway": 0, "nh": 1, "urban": 2, "hill": 3, "motorway": 4, "trunk": 5, "shuttle": 6}
 
 
 def traffic_factor(road: str, hour: float) -> float:
@@ -34,7 +37,9 @@ def traffic_factor(road: str, hour: float) -> float:
     g = lambda mu, s: np.exp(-0.5 * ((hour - mu) / s) ** 2)  # noqa: E731
     if road == "urban":
         return float(1 - 0.45 * g(9.5, 1.5) - 0.5 * g(19, 2.0))
-    if road == "nh":
+    if road == "shuttle":
+        return 1.0
+    if road in ("nh", "trunk"):
         return float(1 - 0.12 * g(10, 2.5) - 0.12 * g(18.5, 2.5))
     return float(1 - 0.05 * g(18, 3))
 
@@ -52,16 +57,26 @@ class TripContext:
     wind_ms: float = 0.0
     wind_dir: float = 0.0     # radians
     temp_fc_err: float = 0.0
+    road_wet_mult: float = 1.0   # winter: wet / slush
+    cap_coef: float = 0.005      # cold-capacity loss per °C below 10 °C (vehicle- and age-specific)
+    batt_heat_mult: float = 1.0
 
     @staticmethod
     def sample(rng, vehicle: Vehicle, temp_c: float, hour: float) -> "TripContext":
         # cars: 1–5 occupants + luggage; two-wheelers: rider, sometimes a pillion and luggage
-        payload = rng.uniform(80, 420) if vehicle.kind == "car" else rng.uniform(65, 175)
-        return TripContext(vehicle, temp_c, hour, aggressiveness=float(rng.lognormal(0, 0.15)),
-                           speed_pref=float(rng.uniform(0.88, 1.10)), payload_kg=float(payload),
-                           crr_mult=float(rng.lognormal(0, 0.10)), ac_mult=float(rng.uniform(0.6, 1.5)),
-                           wind_ms=float(abs(rng.normal(0, 3.5))), wind_dir=float(rng.uniform(0, 2 * np.pi)),
-                           temp_fc_err=float(rng.normal(0, 2.0)))
+        payload = {"car": (80, 420), "2w": (65, 175), "van": (150, 1100)}[vehicle.kind]
+        ctx = TripContext(vehicle, temp_c, hour, aggressiveness=float(rng.lognormal(0, 0.15)),
+                          speed_pref=float(rng.uniform(0.88, 1.10)), payload_kg=float(rng.uniform(*payload)),
+                          crr_mult=float(rng.lognormal(0, 0.10)), ac_mult=float(rng.uniform(0.6, 1.5)),
+                          wind_ms=float(abs(rng.normal(0, 3.5))), wind_dir=float(rng.uniform(0, 2 * np.pi)),
+                          temp_fc_err=float(rng.normal(0, 2.0)))
+        # winter draws (always drawn, so random streams stay aligned across climates)
+        wet = rng.uniform() < (0.45 if temp_c < 3 else 0.15)
+        slush = float(rng.uniform(1.1, 1.5) if temp_c < 3 else rng.uniform(1.02, 1.12))
+        ctx.road_wet_mult = slush if wet else 1.0
+        ctx.cap_coef = float(0.005 * rng.uniform(0.5, 1.8))
+        ctx.batt_heat_mult = float(rng.uniform(0.4, 1.8))
+        return ctx
 
 
 def planned_speed(road: str, hour: float, veh: Vehicle | None = None) -> float:
@@ -70,8 +85,8 @@ def planned_speed(road: str, hour: float, veh: Vehicle | None = None) -> float:
 
 
 def allowed(net: Network, seg_idx: int, veh: Vehicle) -> bool:
-    """Two-wheelers may not use access-controlled expressways."""
-    return veh.expressway_allowed or net.segs[seg_idx].road != "expressway"
+    """Small two-wheelers may not use access-controlled expressways / motorways."""
+    return veh.expressway_allowed or net.segs[seg_idx].road not in ("expressway", "motorway")
 
 
 def true_segment_energy(net: Network, seg_idx: int, ctx: TripContext, hour: float, rng) -> tuple[float, float]:
@@ -89,15 +104,21 @@ def true_segment_energy(net: Network, seg_idx: int, ctx: TripContext, hour: floa
     d = s.km * 1000
     temp = ctx.temp_c
     rho = air_density(temp, s.alt_m)
+    if s.road == "shuttle":                                              # on the train: only cabin load
+        hours = s.km / FREE_SPEED["shuttle"]
+        p = veh.aux_kw + (hvac_kw(temp, veh.heat_pump) * ctx.ac_mult if veh.has_hvac else 0.0)
+        return float(p * hours * rng.lognormal(0, 0.03)), float(hours)
     eta = veh.eta_drive * (1 - 0.07 * ((v_kmh - 65) / 55) ** 2)         # motor/inverter efficiency map
-    f = m * G * veh.crr * ctx.crr_mult + 0.5 * rho * veh.cda_m2 * v_air ** 2
+    crr = veh.crr * ctx.crr_mult * (1 + 0.005 * max(0.0, 15 - temp)) * ctx.road_wet_mult
+    f = m * G * crr + 0.5 * rho * veh.cda_m2 * v_air ** 2
     e_trac = f * d / eta
     e_pot = m * G * (s.gain_m / eta - veh.eta_regen * s.loss_m)
     stops = STOPS_PER_KM[s.road] * (1 + 1.5 * (ctx.aggressiveness - 1))
     e_kin = max(stops, 0) * s.km * 0.5 * m * (v * ctx.aggressiveness ** 0.5) ** 2 * (1 - veh.eta_regen) / eta
     hours = d / v / 3600
     if veh.has_hvac:
-        p_hvac = hvac_kw(temp) * ctx.ac_mult + 0.5 * max(0.0, (temp - 35) / 10)  # cabin + battery cooling
+        p_hvac = hvac_kw(temp, veh.heat_pump) * ctx.ac_mult + 0.5 * max(0.0, (temp - 35) / 10)  # cabin + battery cooling
+        p_hvac += float(battery_heat_kw(temp)) * ctx.batt_heat_mult                      # battery heating
     else:  # two-wheeler: passively cooled pack loses a little efficiency in heat
         p_hvac = 0.0
         eta *= 1 - 0.02 * max(0.0, (temp - 35) / 10)
@@ -106,6 +127,7 @@ def true_segment_energy(net: Network, seg_idx: int, ctx: TripContext, hour: floa
     p_avg = max(e / hours, 0.0)
     e *= 1 + 0.025 * (p_avg / 20.0) ** 2                                  # battery I²R losses
     e = max(e + e_aux / J_PER_KWH, e_aux / J_PER_KWH)
+    e /= 1 - ctx.cap_coef * max(0.0, 10 - temp)                          # cold pack: less usable capacity
     return float(e * rng.lognormal(0, 0.03)), float(hours)
 
 
@@ -117,6 +139,7 @@ def features(net: Network, seg_idx: int, veh: Vehicle, temp_fc: float, hour: flo
             "grade_up": s.gain_m / (s.km * 10), "grade_down": s.loss_m / (s.km * 10), "temp": temp_fc,
             "alt": s.alt_m, "road": ROAD_CODE[s.road], "hour": hour, "mass": veh.mass_kg + payload_kg,
             "cda": veh.cda_m2, "crr": veh.crr, "eta": veh.eta_drive, "battery": veh.battery_kwh, "veh": veh.key,
+            "hp": float(veh.heat_pump and veh.has_hvac), "payload": payload_kg,
             "road_name": s.road}
 
 
@@ -133,28 +156,58 @@ def random_trip(net: Network, rng, n_min: int = 3, n_max: int = 14, veh: Vehicle
     return path
 
 
-def climate_temp(rng, month: int | None = None) -> float:
-    """North/central India: mild winters, very hot pre-monsoon summers."""
-    month = int(rng.integers(1, 13)) if month is None else month
+EU_MONTHLY = {  # approximate mean daytime temperature by climate zone (°C)
+    "nordic": [-3, -3, 1, 6, 12, 16, 19, 18, 13, 7, 2, -2],
+    "continental": [0, 2, 6, 11, 16, 19, 21, 21, 16, 11, 5, 1],
+    "atlantic": [5, 6, 9, 12, 15, 18, 20, 20, 17, 13, 8, 6],
+    "med": [10, 11, 14, 17, 21, 25, 28, 28, 24, 19, 14, 11],
+}
+SEASON_MONTHS = {"winter": (12, 1, 2), "summer": (6, 7, 8), "any": tuple(range(1, 13))}
+
+
+def climate_temp(rng, month: int | None = None, region: str = "in", zone: str = "continental",
+                 season: str = "any") -> float:
+    """India (north/central): mild winters, very hot pre-monsoon summers.
+    Europe: monthly means per climate zone, with day-to-day and cold-snap variability."""
+    if month is None:
+        month = int(rng.choice(SEASON_MONTHS[season]))
+    if region == "eu":
+        base = EU_MONTHLY[zone][month - 1]
+        t = base + rng.normal(0, 4.0)
+        if month in (12, 1, 2) and rng.uniform() < 0.15:   # cold snap
+            t -= rng.uniform(5, 12)
+        return float(t)
     base = {1: 15, 2: 19, 3: 25, 4: 31, 5: 35, 6: 34, 7: 31, 8: 30, 9: 30, 10: 27, 11: 21, 12: 16}[month]
     return float(base + rng.normal(0, 4) + rng.uniform(-4, 7))
 
 
-def generate_dataset(net: Network, n_trips: int = 4000, seed: int = 0, vehicles=None) -> pd.DataFrame:
+def trip_zone(net: Network, node: int) -> str:
+    from .europe import ZONE
+
+    return ZONE.get(net.country.get(node, ""), "continental")
+
+
+def generate_dataset(net: Network, n_trips: int = 4000, seed: int = 0, vehicles=None, trip_offset: int = 0,
+                     season: str = "any") -> pd.DataFrame:
     rng = np.random.default_rng(seed)
-    vehicles = vehicles or list(VEHICLES)
+    reg = net.region.key
+    if vehicles is None:
+        from .vehicles import REGION_VEHICLES
+
+        vehicles = REGION_VEHICLES[reg]
     rows = []
-    for t in range(n_trips):
+    for t in range(trip_offset, trip_offset + n_trips):
         veh = VEHICLES[str(rng.choice(vehicles))]
-        temp = climate_temp(rng)
+        n_max = 6 if veh.kind == "2w" and veh.region == "in" else 14  # Indian scooter trips are shorter
+        path = random_trip(net, rng, n_max=n_max, veh=veh)
+        temp = climate_temp(rng, region=reg, zone=trip_zone(net, net.segs[path[0]].a), season=season)
         hour = float(rng.uniform(5, 23))
         ctx = TripContext.sample(rng, veh, temp, hour)
         h = hour
-        n_max = 14 if veh.kind == "car" else 6  # scooter trips are shorter
-        for si in random_trip(net, rng, n_max=n_max, veh=veh):
+        for si in path:
             e, dt = true_segment_energy(net, si, ctx, h, rng)
             f = features(net, si, veh, temp + ctx.temp_fc_err, h)
-            f.update(trip=t, seg=si, energy=e, hours=dt, true_temp=temp)
+            f.update(trip=t, seg=si, energy=e, hours=dt, true_temp=temp, region=reg)
             rows.append(f)
             h = (h + dt) % 24
     return pd.DataFrame(rows)
