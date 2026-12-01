@@ -91,7 +91,9 @@ def require_fleet(p: dict = Depends(require_user)) -> dict:
 # ---------------------------------------------------------------- public
 @app.get("/api/healthz")
 def healthz() -> dict:
-    return {"ok": True, "version": __version__}
+    from .live import CFG
+
+    return {"ok": True, "version": __version__, "live_key_loaded": bool(CFG.ocm_key)}
 
 
 @app.get("/api/metrics")

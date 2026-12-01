@@ -10,7 +10,23 @@ from __future__ import annotations
 import argparse
 
 
+def load_dotenv(path=".env"):
+    """Read KEY=value lines from .env (inline '# comments' allowed) without overriding real env vars."""
+    import os
+
+    if not os.path.exists(path):
+        return
+    for line in open(path, encoding="utf-8"):
+        line = line.split(" #")[0].strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        if v.strip():
+            os.environ.setdefault(k.strip(), v.strip())
+
+
 def main(argv=None):
+    load_dotenv()
     ap = argparse.ArgumentParser(prog="evroute")
     sub = ap.add_subparsers(dest="cmd", required=True)
     e = sub.add_parser("experiments"); e.add_argument("--quick", action="store_true")

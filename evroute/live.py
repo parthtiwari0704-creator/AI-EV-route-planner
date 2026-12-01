@@ -40,6 +40,24 @@ from .network import REGIONS, Hub, Node, Segment, finalize, haversine_km
 UA = "EVRoute/3.0 (+https://github.com/parthtiwari0704-creator/AI-EV-route-planner)"
 
 
+def _load_env_files():
+    """Read evroute.env / .env from the project folder, however the server was started."""
+    root = Path(__file__).resolve().parent.parent
+    for name in (".env", "evroute.env"):
+        f = root / name
+        if not f.exists():
+            continue
+        for line in f.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.split(" #")[0].strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                if v.strip():
+                    os.environ.setdefault(k.strip(), v.strip())
+
+
+_load_env_files()
+
+
 class LiveDataError(RuntimeError):
     pass
 
@@ -52,6 +70,7 @@ class LiveConfig:
     meteo_url: str = os.getenv("EVROUTE_METEO_URL", "https://api.open-meteo.com")
     meteo_key: str = os.getenv("EVROUTE_METEO_KEY", "")
     nominatim_url: str = os.getenv("EVROUTE_NOMINATIM_URL", "https://nominatim.openstreetmap.org")
+    overpass_url: str = os.getenv("EVROUTE_OVERPASS_URL", "https://overpass-api.de/api/interpreter")
     cache_path: str = os.getenv("EVROUTE_CACHE", str(Path.home() / ".evroute_cache.sqlite"))
     cache_ttl_s: int = int(os.getenv("EVROUTE_CACHE_TTL", str(6 * 3600)))
     timeout_s: float = 20.0
@@ -226,31 +245,108 @@ def parse_price(text: str | None, default: float) -> float:
     return v if 0.05 <= v <= 60 else default
 
 
-def ocm_chargers(route_coords, corridor_km: float = 3.0, min_kw: float = 40.0, max_results: int = 500,
+def _conn_kw(c: dict) -> float:
+    """Power of one connection; many listings (especially in India) leave PowerKW empty, so infer it
+    from the charging level / current type: DC fast ≈ 50 kW, AC level 2 ≈ 7.4 kW."""
+    if c.get("PowerKW"):
+        return float(c["PowerKW"])
+    level = c.get("LevelID") or (c.get("Level") or {}).get("ID")
+    current = c.get("CurrentTypeID") or (c.get("CurrentType") or {}).get("ID")
+    if level == 3 or current == 30:
+        return 50.0
+    if level == 2:
+        return 7.4
+    return 0.0
+
+
+def ocm_chargers(route_coords, corridor_km: float = 5.0, min_kw: float = 7.0, max_results: int = 1000,
                  default_price: float = 0.59) -> list[dict]:
     if not CFG.ocm_key:
         raise LiveDataError("Open Charge Map needs an API key: set EVROUTE_OCM_KEY (free registration)")
+    # no server-side power filter: listings with an unknown power would be dropped
     data = fetch_json(CFG.ocm_url, {"output": "json", "compact": "true", "verbose": "false", "key": CFG.ocm_key,
                                     "polyline": encode_polyline(simplify(route_coords)), "distance": corridor_km,
-                                    "distanceunit": "KM", "minpowerkw": min_kw, "maxresults": max_results})
+                                    "distanceunit": "KM", "maxresults": max_results})
     if not isinstance(data, list):
         raise LiveDataError("Open Charge Map: unexpected response")
     out = []
     for p in data:
         a = p.get("AddressInfo") or {}
         conns = p.get("Connections") or []
-        kws = [c.get("PowerKW") or 0 for c in conns]
+        kws = [_conn_kw(c) for c in conns]
         if not kws or max(kws) < min_kw or a.get("Latitude") is None:
             continue
         st = p.get("StatusType") or {}
         if st.get("IsOperational") is False:
             continue
-        ports = sum(int(c.get("Quantity") or 1) for c in conns if (c.get("PowerKW") or 0) >= min_kw)
+        ports = sum(int(c.get("Quantity") or 1) for c, k in zip(conns, kws) if k >= min_kw)
         out.append({"id": p.get("ID"), "name": a.get("Title") or "Charger", "lat": float(a["Latitude"]),
                     "lon": float(a["Longitude"]), "power_kw": float(max(kws)),
                     "ports": int(p.get("NumberOfPoints") or ports or 1),
                     "price": parse_price(p.get("UsageCost"), default_price),
                     "operator": ((p.get("OperatorInfo") or {}).get("Title")), "usage_cost": p.get("UsageCost")})
+    return out
+
+
+KW_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(kw|w)?", re.I)
+
+
+def _osm_kw(tags: dict) -> tuple[float, bool]:
+    """Best power estimate for an OSM charging station → (kW, known?)."""
+    best = 0.0
+    for k, v in tags.items():
+        if k.startswith("socket:") and k.endswith(":output"):
+            for m in KW_RE.finditer(str(v)):
+                x = float(m.group(1).replace(",", "."))
+                if (m.group(2) or "").lower() == "w" or x > 1000:
+                    x /= 1000
+                best = max(best, x)
+    if best:
+        return best, True
+    sockets = " ".join(k for k in tags if k.startswith("socket:"))
+    if any(t in sockets for t in ("ccs", "chademo", "type2_combo", "gb_t", "gbt")):
+        return 50.0, False
+    if "type2" in sockets or "type1" in sockets:
+        return 7.4, False
+    return 15.0, False            # unknown: conservative guess
+
+
+def osm_chargers(route_coords, corridor_km: float = 5.0, min_kw: float = 7.0, default_price: float = 22.0) -> list[dict]:
+    """Charging stations mapped in OpenStreetMap (amenity=charging_station) along the route, via Overpass.
+    OSM covers many Indian networks that Open Charge Map misses. Data © OpenStreetMap contributors (ODbL)."""
+    pts = simplify(route_coords, 90)
+    line = ",".join(f"{a:.4f},{b:.4f}" for a, b in pts)
+    q = (f'[out:json][timeout:60];(node(around:{int(corridor_km * 1000)},{line})["amenity"="charging_station"];'
+         f'way(around:{int(corridor_km * 1000)},{line})["amenity"="charging_station"];);out center tags;')
+    data = fetch_json(CFG.overpass_url, {"data": q}, ttl=24 * 3600)
+    out = []
+    for e in data.get("elements", []):
+        lat = e.get("lat") or (e.get("center") or {}).get("lat")
+        lon = e.get("lon") or (e.get("center") or {}).get("lon")
+        if lat is None:
+            continue
+        t = e.get("tags", {})
+        kw, known = _osm_kw(t)
+        if kw < min_kw:
+            continue
+        try:
+            ports = int(str(t.get("capacity", "1")).split(";")[0])
+        except ValueError:
+            ports = 1
+        name = t.get("name") or t.get("operator") or t.get("brand") or "Charging station"
+        out.append({"id": f"osm{e.get('id')}", "name": name + ("" if known else " (power est.)"), "lat": float(lat),
+                    "lon": float(lon), "power_kw": kw, "ports": max(1, ports),
+                    "price": parse_price(t.get("charge"), default_price), "operator": t.get("operator"),
+                    "usage_cost": t.get("charge")})
+    return out
+
+
+def merge_chargers(a: list[dict], b: list[dict], within_m: float = 150) -> list[dict]:
+    """Add stations from b that are not already in a (same place within `within_m`)."""
+    out = list(a)
+    for c in b:
+        if all(haversine_km(c["lat"], c["lon"], x["lat"], x["lon"]) * 1000 > within_m for x in out):
+            out.append(c)
     return out
 
 
@@ -280,21 +376,34 @@ def _road_class(kmh: float, region: str) -> str:
 
 
 def build_live_network(origin: str, dest: str, region: str = "eu", max_seg_km: float = 40.0,
-                       corridor_km: float = 3.0, min_kw: float = 40.0, alternatives: bool = True):
+                       corridor_km: float = 5.0, min_kw: float = 7.0, alternatives: bool = True):
     """Return (network, origin node, dest node, meta)."""
     t0 = time.time()
     oa, ob = geocode(origin), geocode(dest)
     routes = osrm_routes(oa[:2], ob[:2], alternatives)
     reg = REGIONS[region]
     all_coords = [c for r in routes for c in r["coords"]]
-    chargers = ocm_chargers(routes[0]["coords"], corridor_km, min_kw,
-                            default_price=0.59 if region == "eu" else 22.0)
+    price0 = 0.59 if region == "eu" else 22.0
+    found, errors = {}, []
+    try:
+        found["Open Charge Map"] = ocm_chargers(routes[0]["coords"], corridor_km, min_kw, default_price=price0)
+    except LiveDataError as e:
+        errors.append(str(e))
+    try:
+        found["OpenStreetMap"] = osm_chargers(routes[0]["coords"], corridor_km, min_kw, default_price=price0)
+    except LiveDataError as e:
+        errors.append(str(e))
+    if not found:
+        raise LiveDataError("; ".join(errors) or "no charger source available")
+    chargers = merge_chargers(found.get("Open Charge Map", []), found.get("OpenStreetMap", []))
     nodes: list[Node] = [Node(0, oa[2].split(",")[0], oa[0], oa[1], 0.0, True, None),
                          Node(1, ob[2].split(",")[0], ob[0], ob[1], 0.0, True, None)]
     segs: list[Segment] = []
-    meta = {"routes": [], "chargers": len(chargers), "sources": ["OSRM", "Open Charge Map", "Open-Meteo"],
+    meta = {"routes": [], "chargers": len(chargers), "by_source": {k: len(v) for k, v in found.items()},
+            "source_errors": errors, "sources": ["OSRM", *found, "Open-Meteo"],
             "attribution": ["Routing © OSRM / OpenStreetMap contributors (ODbL)",
                             "Charging data © Open Charge Map contributors (mixed licences, see openchargemap.org)",
+                            "Charging stations © OpenStreetMap contributors (ODbL), via Overpass API",
                             "Weather & elevation: Open-Meteo.com (CC BY 4.0)"]}
     pending = []  # (node_id, lat, lon) whose elevation is still unknown
     pending += [(0, oa[0], oa[1]), (1, ob[0], ob[1])]

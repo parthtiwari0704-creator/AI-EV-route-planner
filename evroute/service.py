@@ -96,7 +96,9 @@ def plan_trip(origin: str, dest: str, vehicle: str = "idthree", region: str = "e
 
         try:
             net, a, b, lm = build_live_network(origin, dest, region)
-            meta = {"data_source": "live (OSRM roads, Open Charge Map chargers, Open-Meteo)", "live": lm}
+            src = " + ".join(f"{n} {k}" for k, n in lm.get("by_source", {}).items())
+            meta = {"data_source": f"live: OSRM roads, {lm['chargers']} chargers along the route ({src}), Open-Meteo weather",
+                    "live": lm}
             if temp is None:
                 try:
                     temp = forecast_temp(*lm["midpoint"], hours_ahead=max(0.0, hour - time.localtime().tm_hour))["temp_c"]

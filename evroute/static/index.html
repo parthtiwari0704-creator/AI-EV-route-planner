@@ -185,7 +185,8 @@ $("#acctBtn").onclick=()=>S.user?show("account"):openAuth("login");
 function renderAcctBtn(){$("#acctBtn").textContent=S.user?S.user.email.split("@")[0]:((I18N[S.lang]||{}).login||"Log in")}
 
 // ---------------- region ----------------
-$$("#regionSeg button").forEach(b=>b.onclick=()=>{S.region=b.dataset.r;store.set("region",S.region);loadMeta()});
+$$("#regionSeg button").forEach(b=>b.onclick=async()=>{if(S.region===b.dataset.r)return;S.region=b.dataset.r;store.set("region",S.region);clearPlan();await loadMeta();show("plan");run()});
+function clearPlan(){if(map){layers.forEach(l=>map.removeLayer(l));layers=[]}["#cards","#stops","#socChart","#simBox","#actions","#cmp","#srcNote"].forEach(k=>$(k).innerHTML="")}
 async function loadMeta(){$$("#regionSeg button").forEach(b=>b.classList.toggle("on",b.dataset.r===S.region));
   S.meta=await api(`/api/meta?region=${S.region}&scenario=${S.scenario}`);const M=S.meta;
   $$(".cur").forEach(e=>e.textContent=M.symbol);$("#vot").value=M.value_of_time;$("#scenRow").style.display=S.region==="eu"?"":"none";
@@ -204,7 +205,7 @@ function lbl(){$("#socl").textContent=Math.round($("#soc").value*100)+"%";$("#tl
 ["soc","t","a","payload"].forEach(id=>$("#"+id).addEventListener("input",()=>{if(id==="t")S.tAuto=false;lbl()}));
 $$("#alphaChips .chip").forEach(c=>c.onclick=()=>{$("#a").value=c.dataset.a;lbl()});
 $$("#seasonChips .chip").forEach(c=>c.onclick=()=>{if(c.dataset.t==="auto"){S.tAuto=true;if(!S.live)setLive(true)}else{S.tAuto=false;$("#t").value=c.dataset.t}lbl()});
-$$("#scenChips .chip").forEach(c=>c.onclick=()=>{S.scenario=c.dataset.s;$$("#scenChips .chip").forEach(x=>x.classList.toggle("on",x===c));loadMeta()});
+$$("#scenChips .chip").forEach(c=>c.onclick=async()=>{S.scenario=c.dataset.s;$$("#scenChips .chip").forEach(x=>x.classList.toggle("on",x===c));clearPlan();await loadMeta();run()});
 function setLive(on){S.live=on;$$("#liveChips .chip").forEach(x=>x.classList.toggle("on",+x.dataset.l===(on?1:0)))}
 $$("#liveChips .chip").forEach(c=>c.onclick=()=>setLive(c.dataset.l==="1"));
 
@@ -227,7 +228,7 @@ async function run(){const b=$("#go");b.disabled=true;b.textContent=S.live?"Fetc
   const [hh,mm]=$("#h").value.split(":").map(Number);const v=S.meta.vehicles.find(x=>x.key===$("#v").value);
   const body={region:S.region,scenario:S.scenario,origin:$("#o").value,dest:$("#d").value,vehicle:$("#v").value,soc:+$("#soc").value,temp:S.tAuto?null:+$("#t").value,
     hour:(hh||0)+(mm||0)/60,alpha:+$("#a").value,value_of_time:+$("#vot").value,simulate:200,live:S.live,payload:v&&v.kind==="van"?+$("#payload").value:null};
-  try{const j=await api("/api/plan",{method:"POST",body:JSON.stringify(body)});S.last=j;showPlan(j)}catch(e){$("#cards").innerHTML=`<div class="banner bad">${esc(e.message)}</div>`}
+  try{const j=await api("/api/plan",{method:"POST",body:JSON.stringify(body)});S.last=j;showPlan(j)}catch(e){if(e instanceof TypeError){offline()}else{$("#cards").innerHTML=`<div class="banner bad">${esc(e.message)}</div>`;$("#cards").style.display="block"}}
   b.disabled=false;applyLang()}
 function showPlan(j){const R=j.risk_aware,D=j.deterministic,sym=j.symbol;
   $("#srcNote").innerHTML=`<div class="banner ${j.live_error?"warn":"info"}">${esc(j.data_source)}${j.live_error?` — ${esc(j.live_error)}`:""} · ${f1(j.temp)} °C${j.temp_source?` (${esc(j.temp_source)})`:""} · computed in ${j.compute_s}s</div>`;
@@ -235,11 +236,11 @@ function showPlan(j){const R=j.risk_aware,D=j.deterministic,sym=j.symbol;
     if(R.feasible){const pl=L.polyline(R.coords,{color:"#1d6fd8",weight:6}).addTo(map);layers.push(pl);map.fitBounds(pl.getBounds(),{padding:[30,30]});
       R.stops.forEach((s,i)=>layers.push(L.marker([s.lat,s.lon]).bindPopup(`<b>${i+1}. ${esc(s.name)}</b><br>${s.socket?"15 A socket":s.kw+" kW × "+s.ports} · ${Math.round(s.arrive_soc*100)}% → ${Math.round(s.target_soc*100)}%<br>queue ${Math.round(s.wait_min)} min · charge ${Math.round(s.charge_min)} min · ${sym}${f1(s.cost)}`).addTo(map)))}}else drawSVG(R.feasible?R:null);
   if(!R.feasible){const sug=j.suggested_alpha;
-    $("#cards").innerHTML=`<div class="banner bad">No route keeps the risk at α = ${j.alpha} for this vehicle: the trip crosses a <b>charging desert</b> (a gap between chargers longer than its safe range at ${f1(j.temp)} °C).</div>`+
+    $("#cards").style.display="block";$("#cards").innerHTML=`<div class="banner bad">No route keeps the risk at α = ${j.alpha} for this vehicle: the trip crosses a <b>charging desert</b> (a gap between chargers longer than its safe range at ${f1(j.temp)} °C).</div>`+
       (sug?`<p>A plan exists at <b>α = ${sug}</b>. <button class="btn sm" onclick="$('#a').value=${sug};lbl();run()">Use α = ${sug}</button></p>`:`<p class="note">No plan even at α = 0.4 — try a larger battery, a warmer day or a shorter trip.</p>`)+
       (j.afir_hint?`<p><button class="btn sec sm" onclick="document.querySelector('[data-s=afir]').click();setTimeout(run,400)">Try the AFIR-2027 charging network</button></p>`:"");
     $("#stops").innerHTML="";$("#socChart").innerHTML="";$("#simBox").innerHTML="";$("#actions").innerHTML="";cmp(j);return}
-  $("#cards").innerHTML=[[hm(R.total_h),`door to door · ${Math.round(R.km)} km`],[`${R.stops.length}`,`charging stops · ${hm(R.charge_h+R.wait_h)}`],[sym+Math.round(R.cost).toLocaleString(),`energy · ${f1(R.kwh_per_100km)} kWh/100 km`],[R.sim?f1(R.sim.stranded_pct)+"%":"—",`stranded in ${R.sim?R.sim.n:0} simulated trips`]].map(([v,l])=>`<div class="card"><div class="v">${v}</div><div class="l">${l}</div></div>`).join("");
+  $("#cards").style.display="";$("#cards").innerHTML=[[hm(R.total_h),`door to door · ${Math.round(R.km)} km`],[`${R.stops.length}`,`charging stops · ${hm(R.charge_h+R.wait_h)}`],[sym+Math.round(R.cost).toLocaleString(),`energy · ${f1(R.kwh_per_100km)} kWh/100 km`],[R.sim?f1(R.sim.stranded_pct)+"%":"—",`stranded in ${R.sim?R.sim.n:0} simulated trips`]].map(([v,l])=>`<div class="card"><div class="v">${v}</div><div class="l">${l}</div></div>`).join("");
   const dep=S.last?((+$("#h").value.split(":")[0])+(+$("#h").value.split(":")[1]||0)/60):7;
   $("#stops").innerHTML=R.stops.length?`<ul class="timeline">${R.stops.map((s,i)=>`<li><span class="dot">${i+1}</span><div><b>${esc(s.name)}</b><div class="note">${s.socket?'<span class="pill o">15 A socket</span>':`${s.kw} kW × ${s.ports}`} · arrive ~${clock(s.eta_h)} · queue ${Math.round(s.wait_min)} min</div></div><div style="text-align:right"><b>${Math.round(s.arrive_soc*100)}→${Math.round(s.target_soc*100)}%</b><div class="note">${Math.round(s.charge_min)} min · ${sym}${f1(s.cost)}</div></div></li>`).join("")}</ul><p class="note">Arrive with ~${Math.round(R.arrive_soc*100)} % (median).</p>`:`<p class="note">No charging needed — arrive with ${Math.round(R.arrive_soc*100)} %.</p>`;
   $("#actions").innerHTML=(j.trip_id?`<span class="pill g">saved to your trips</span><a class="btn sec sm" href="#" onclick="gpx(${j.trip_id});return false">GPX</a>`:`<button class="btn sec sm" onclick="openAuth('signup')">Save trip (free account)</button>`)+
@@ -328,7 +329,8 @@ let resLoaded=false;async function loadResearch(){if(resLoaded)return;resLoaded=
 
 // ---------------- boot ----------------
 if("serviceWorker" in navigator)navigator.serviceWorker.register("/sw.js").catch(()=>{});
-(async()=>{initMap();applyLang();await loadMe();await loadMeta();const v=(location.hash||"#plan").slice(1);if(["plan","fleet","research","pricing","developers","account"].includes(v))show(v);run()})();
+function offline(){$("#cards").style.display="block";const m=`<div class="banner bad"><b>Can't reach the EVRoute server.</b> Start it with your EVRoute shortcut (Ctrl + Alt + E) — keep its black window open — then reload this page. <button class="btn sm" onclick="location.reload()">Reload</button></div>`;$("#srcNote").innerHTML=m;$("#cards").innerHTML=m}
+(async()=>{initMap();applyLang();try{await loadMe();await loadMeta()}catch(e){offline();return}const v=(location.hash||"#plan").slice(1);if(["plan","fleet","research","pricing","developers","account"].includes(v))show(v);run()})();
 </script>
 </body>
 </html>
