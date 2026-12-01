@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EVRoute-India — Uncertainty-aware EV route & charging planner</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
+<style>
+:root{--bg:#f3f5f8;--ink:#121820;--muted:#5d6876;--line:#dfe4ea;--blue:#1f5fa8;--green:#2f8a57;--orange:#d9822b;--red:#b8322a;--grey:#8a929c}
+*{box-sizing:border-box}body{margin:0;font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--ink);background:var(--bg)}
+header{display:flex;align-items:center;gap:18px;padding:12px 22px;background:#0f2236;color:#fff}
+header b{font-size:18px}header span{color:#9fb3c8;font-size:13px}
+header nav{margin-left:auto;display:flex;gap:4px}header nav button{all:unset;cursor:pointer;padding:7px 12px;border-radius:7px;color:#c9d6e3}header nav button.on{background:#1f3b58;color:#fff}
+.wrap{display:grid;grid-template-columns:330px 1fr;gap:14px;padding:14px;height:calc(100vh - 54px)}
+.panel{background:#fff;border:1px solid var(--line);border-radius:10px;padding:14px;overflow:auto}
+label{display:block;font-size:12px;color:var(--muted);margin:10px 0 3px}
+select,input{width:100%;font:inherit;padding:7px 9px;border:1px solid var(--line);border-radius:7px;background:#fff}
+input[type=range]{padding:0}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+button.go{width:100%;margin-top:14px;font:inherit;font-weight:600;border:0;border-radius:8px;padding:10px;background:var(--blue);color:#fff;cursor:pointer}button.go:disabled{opacity:.6}
+.right{display:grid;grid-template-rows:minmax(320px,52%) 1fr;gap:14px;min-height:0}
+#map{border-radius:10px;border:1px solid var(--line);min-height:300px;background:#e8edf2}
+.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:12px}.card{border:1px solid var(--line);border-radius:9px;padding:10px 12px}.card .v{font-size:20px;font-weight:650}.card .l{font-size:12px;color:var(--muted)}
+table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:6px;border-bottom:1px solid var(--line)}th{font-size:12px;color:var(--muted);font-weight:600}td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
+.bot{display:grid;grid-template-columns:1.1fr 1fr;gap:14px;min-height:0}
+.note{font-size:12px;color:var(--muted)}.pill{display:inline-block;padding:1px 8px;border-radius:99px;font-size:11.5px;background:#e8f0f9;color:var(--blue)}.pill.r{background:#f8e5e3;color:var(--red)}.pill.g{background:#e4f3ea;color:var(--green)}
+.leg{display:flex;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--muted);margin-top:4px}.leg i{display:inline-block;width:14px;height:3px;margin-right:4px;vertical-align:middle}
+.tab{display:none}.tab.on{display:grid}
+#research{padding:14px;grid-template-columns:1fr;gap:14px;overflow:auto;height:calc(100vh - 54px)}
+.figs{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:12px}.figs img{width:100%;border:1px solid var(--line);border-radius:8px;background:#fff}
+@media(max-width:1000px){.wrap{grid-template-columns:1fr;height:auto}.right{grid-template-rows:auto auto}.bot{grid-template-columns:1fr}.cards{grid-template-columns:1fr 1fr}}
+</style>
+</head>
+<body>
+<header><b>EVRoute-India</b><span>Uncertainty-aware route & charging planning for electric vehicles</span>
+  <nav><button class="on" data-t="planner">Planner</button><button data-t="research">Research results</button></nav></header>
+
+<section class="tab on wrap" id="planner">
+  <div class="panel">
+    <label>From</label><select id="o"></select>
+    <label>To</label><select id="d"></select>
+    <label>Vehicle</label><select id="v"></select>
+    <div class="row2"><div><label>Start charge <b id="socl"></b></label><input type="range" id="soc" min="0.2" max="1" step="0.05" value="0.9"></div>
+      <div><label>Temperature <b id="tl"></b></label><input type="range" id="t" min="5" max="47" step="1" value="34"></div></div>
+    <div class="row2"><div><label>Departure hour</label><input type="number" id="h" min="0" max="23" value="7"></div>
+      <div><label>Value of time (₹/h)</label><input type="number" id="vot" value="300"></div></div>
+    <label>Risk level α — chance of dipping below the 10 % reserve <b id="al"></b></label>
+    <input type="range" id="a" min="0.01" max="0.3" step="0.01" value="0.05">
+    <button class="go" id="go">Plan trip</button>
+    <p class="note" style="margin-top:12px">The planner predicts energy with a physics-informed model, inflates it by a conformal factor so each leg finishes above the reserve with probability ≥ 1−α, then picks the route and charging stops (including charge amounts, queue waits and time-of-day prices) that minimise time + cost. Each plan is then driven 200 times in a stochastic simulator to check the risk.</p>
+    <div id="cmp"></div>
+  </div>
+  <div class="right">
+    <div id="map"></div>
+    <div class="bot">
+      <div class="panel"><div class="cards" id="cards"></div><div id="stops"></div></div>
+      <div class="panel"><b>State of charge along the route</b><div id="socChart"></div><div class="leg"><span><i style="background:var(--blue)"></i>risk-aware (median)</span><span><i style="background:#c7d8ec;height:8px"></i>conformal safety band</span><span><i style="background:var(--orange)"></i>deterministic</span><span><i style="background:var(--red)"></i>10 % reserve</span></div></div>
+    </div>
+  </div>
+</section>
+
+<section class="tab" id="research">
+  <div class="panel" id="resTables"></div>
+  <div class="figs" id="figs"></div>
+</section>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+<script>
+const $=s=>document.querySelector(s);const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const f1=x=>x==null?"—":(+x).toFixed(1),pct=x=>x==null?"—":Math.round(x*100)+"%",hm=h=>h==null?"—":`${Math.floor(h)} h ${String(Math.round((h%1)*60)).padStart(2,"0")} m`;
+let META=null,map=null,layers=[],svgMode=false;
+document.querySelectorAll("header nav button").forEach(b=>b.onclick=()=>{document.querySelectorAll("header nav button").forEach(x=>x.classList.toggle("on",x===b));document.querySelectorAll(".tab").forEach(t=>t.classList.toggle("on",t.id===b.dataset.t));if(b.dataset.t==="research")loadResearch();else if(map&&map.invalidateSize)setTimeout(()=>map.invalidateSize(),50)});
+["soc","t","a"].forEach(id=>$("#"+id).oninput=lbl);function lbl(){$("#socl").textContent=Math.round($("#soc").value*100)+"%";$("#tl").textContent=$("#t").value+" °C";$("#al").textContent=(+$("#a").value).toFixed(2)}
+
+async function init(){META=await fetch("/api/meta").then(r=>r.json());
+  const opts=META.cities.map(c=>c.name).sort().map(n=>`<option>${esc(n)}</option>`).join("");$("#o").innerHTML=opts;$("#d").innerHTML=opts;$("#o").value="Delhi";$("#d").value="Lucknow";
+  $("#v").innerHTML=META.vehicles.map(v=>`<option value="${v.key}" ${v.key==="nexon"?"selected":""}>${esc(v.name)} — ${v.kwh} kWh</option>`).join("");lbl();
+  if(window.L){map=L.map("map",{zoomControl:true}).setView([23.5,78],5);L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",{maxZoom:12,attribution:"© OpenStreetMap contributors"}).addTo(map);
+    META.roads.forEach(r=>L.polyline([r[0],r[1]],{color:"#7d8ea3",weight:r[2]==="expressway"?2.5:1.5,opacity:.55}).addTo(map));
+    META.hubs.forEach(h=>L.circleMarker([h.lat,h.lon],{radius:h.city?4:3,color:"#2f8a57",weight:1,fillOpacity:.8}).bindTooltip(`${esc(h.name)}<br>${h.kw} kW × ${h.ports} · ₹${h.price}/kWh`).addTo(map));}
+  else{svgMode=true;drawSVG(null)}
+  $("#go").onclick=run;run();}
+
+// offline fallback map (no internet → no Leaflet/tiles)
+function drawSVG(plan){const W=900,H=560,lat0=8,lat1=33,lon0=68,lon1=89;const X=lon=>(lon-lon0)/(lon1-lon0)*W,Y=lat=>H-(lat-lat0)/(lat1-lat0)*H;
+  let s=`<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:100%" font-family="system-ui">`;META.roads.forEach(r=>s+=`<line x1="${X(r[0][1])}" y1="${Y(r[0][0])}" x2="${X(r[1][1])}" y2="${Y(r[1][0])}" stroke="#aab6c3" stroke-width="1.4"/>`);
+  META.hubs.forEach(h=>s+=`<circle cx="${X(h.lon)}" cy="${Y(h.lat)}" r="2.5" fill="#2f8a57"/>`);META.cities.forEach(c=>s+=`<circle cx="${X(c.lon)}" cy="${Y(c.lat)}" r="3.5" fill="#121820"/><text x="${X(c.lon)+5}" y="${Y(c.lat)-4}" font-size="9" fill="#5d6876">${esc(c.name)}</text>`);
+  if(plan){s+=`<polyline points="${plan.coords.map(c=>X(c[1])+","+Y(c[0])).join(" ")}" fill="none" stroke="#1f5fa8" stroke-width="4"/>`;plan.stops.forEach(st=>s+=`<circle cx="${X(st.lon)}" cy="${Y(st.lat)}" r="7" fill="#2f8a57" stroke="#fff" stroke-width="2"/>`)}
+  $("#map").innerHTML=s+"</svg>"}
+
+async function run(){$("#go").disabled=true;$("#go").textContent="Planning + simulating 200 trips…";
+  const body={origin:$("#o").value,dest:$("#d").value,vehicle:$("#v").value,soc:+$("#soc").value,temp:+$("#t").value,hour:+$("#h").value,alpha:+$("#a").value,value_of_time:+$("#vot").value,simulate:200};
+  try{const r=await fetch("/api/plan",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});const j=await r.json();if(!r.ok)throw new Error(j.detail);show(j)}catch(e){$("#cards").innerHTML=`<div class="note" style="color:var(--red)">${esc(e.message)}</div>`}
+  $("#go").disabled=false;$("#go").textContent="Plan trip"}
+
+function show(j){const R=j.risk_aware,D=j.deterministic,N=j.naive,A=j.risk_aware_adaptive;
+  if(map&&!svgMode){layers.forEach(l=>map.removeLayer(l));layers=[];
+    if(D.feasible)layers.push(L.polyline(D.coords,{color:"#d9822b",weight:4,opacity:.7,dashArray:"6 6"}).addTo(map));
+    if(R.feasible){const pl=L.polyline(R.coords,{color:"#1f5fa8",weight:6}).addTo(map);layers.push(pl);map.fitBounds(pl.getBounds(),{padding:[30,30]});
+      R.stops.forEach((s,i)=>layers.push(L.marker([s.lat,s.lon]).bindPopup(`<b>Stop ${i+1}: ${esc(s.name)}</b><br>${s.kw} kW · ${Math.round(s.arrive_soc*100)}% → ${Math.round(s.target_soc*100)}%<br>wait ${Math.round(s.wait_min)} min · charge ${Math.round(s.charge_min)} min · ₹${Math.round(s.cost_rs)}`).addTo(map)))}}
+  else drawSVG(R.feasible?R:null);
+  if(!R.feasible){$("#cards").innerHTML=`<div class="note" style="color:var(--red)">No route keeps the risk below α = ${j.alpha} with this vehicle — a charging desert. Raise α, start with more charge, or pick a larger battery.</div>`;$("#stops").innerHTML="";$("#socChart").innerHTML="";cmp(j);return}
+  $("#cards").innerHTML=[[hm(R.total_h),`door to door · ${Math.round(R.km)} km`],[`${R.stops.length}`,`charging stops · ${hm(R.charge_h+R.wait_h)} charging + queue`],["₹"+Math.round(R.cost_rs).toLocaleString("en-IN"),"energy cost"],[R.sim?f1(R.sim.stranded_pct)+"%":"—",`stranded in ${R.sim?R.sim.n:0} simulated trips`]].map(([v,l])=>`<div class="card"><div class="v">${v}</div><div class="l">${l}</div></div>`).join("");
+  $("#stops").innerHTML=R.stops.length?`<table><tr><th>#</th><th>Charging hub</th><th class="n">kW</th><th class="n">SOC</th><th class="n">Queue</th><th class="n">Charge</th><th class="n">₹</th></tr>${R.stops.map((s,i)=>`<tr><td>${i+1}</td><td>${esc(s.name)}</td><td class="n">${s.kw}</td><td class="n">${Math.round(s.arrive_soc*100)}→${Math.round(s.target_soc*100)}%</td><td class="n">${Math.round(s.wait_min)} min</td><td class="n">${Math.round(s.charge_min)} min</td><td class="n">${Math.round(s.cost_rs)}</td></tr>`).join("")}</table>`:`<p class="note">No charging needed — arrive with ${Math.round(R.arrive_soc*100)} %.</p>`;
+  socChart(R,D);cmp(j)}
+
+function socChart(R,D){const W=560,H=230,L=40,Rr=10,T=10,B=28;const mk=Math.max(R.km,D.feasible?D.km:0);const X=k=>L+(W-L-Rr)*k/mk,Y=s=>T+(H-T-B)*(1-s);
+  let s=`<svg viewBox="0 0 ${W} ${H}" style="width:100%" font-size="10" font-family="system-ui">`;[0,.25,.5,.75,1].forEach(v=>s+=`<line x1="${L}" x2="${W-Rr}" y1="${Y(v)}" y2="${Y(v)}" stroke="#eef0f3"/><text x="${L-5}" y="${Y(v)+3}" text-anchor="end" fill="#5d6876">${v*100}%</text>`);
+  for(let k=0;k<=mk;k+=Math.max(50,Math.round(mk/6/50)*50))s+=`<text x="${X(k)}" y="${H-10}" text-anchor="middle" fill="#5d6876">${k} km</text>`;
+  const P=R.soc_profile;s+=`<path d="M${P.map(p=>X(p[0])+","+Y(p[1])).join("L")}L${P.slice().reverse().map(p=>X(p[0])+","+Y(p[2])).join("L")}Z" fill="#c7d8ec" opacity=".8"/>`;
+  if(D.feasible)s+=`<path d="M${D.soc_profile.map(p=>X(p[0])+","+Y(p[1])).join("L")}" fill="none" stroke="#d9822b" stroke-width="1.6" stroke-dasharray="5 4"/>`;
+  s+=`<path d="M${P.map(p=>X(p[0])+","+Y(p[1])).join("L")}" fill="none" stroke="#1f5fa8" stroke-width="2.2"/><line x1="${L}" x2="${W-Rr}" y1="${Y(.1)}" y2="${Y(.1)}" stroke="#b8322a" stroke-dasharray="4 3"/>`;
+  $("#socChart").innerHTML=s+"</svg>"}
+
+function cmp(j){const rows=[["Risk-aware (ours)",j.risk_aware],["+ online learning (ours)",j.risk_aware_adaptive],["Deterministic optimal",j.deterministic],["Naive: shortest + charge when low",j.naive]].filter(r=>r[1]);
+  $("#cmp").innerHTML=`<h4 style="margin:16px 0 6px">Method comparison (200 simulated trips each)</h4><table><tr><th>Method</th><th class="n">Time</th><th class="n">Stranded</th><th class="n">Below 10%</th></tr>${rows.map(([n,p])=>p.feasible?`<tr><td>${esc(n)}</td><td class="n">${hm(p.sim?p.sim.time_p50:p.total_h)}</td><td class="n">${p.sim?`<span class="pill ${p.sim.stranded_pct>1?"r":"g"}">${f1(p.sim.stranded_pct)}%</span>`:"—"}</td><td class="n">${p.sim?f1(p.sim.below_reserve_pct)+"%":"—"}</td></tr>`:`<tr><td>${esc(n)}</td><td colspan="3" class="note">no feasible plan</td></tr>`).join("")}</table><p class="note">"Below 10 %" should stay near α for the risk-aware plans — that is the conformal guarantee at work.</p>`}
+
+let resLoaded=false;async function loadResearch(){if(resLoaded)return;resLoaded=true;let r;try{r=await fetch("/api/results").then(x=>{if(!x.ok)throw 0;return x.json()})}catch(e){$("#resTables").innerHTML="Run <code>python -m evroute experiments</code> to generate research results.";return}
+  const P=r.planning.summary,E=r.energy;const nm={naive:"Naive (original-style)",deterministic:"Deterministic optimal","risk_0.2":"Risk-aware α=0.2","risk_0.1":"Risk-aware α=0.1","risk_0.05":"Risk-aware α=0.05","risk_0.2+adaptive":"Risk-aware α=0.2 + online (ours)"};
+  $("#resTables").innerHTML=`<h3 style="margin-top:0">Planning study — ${r.planning.n_od} origin–destination pairs × ${r.planning.n_sim} simulated executions</h3><table><tr><th>Method</th><th class="n">Plan found</th><th class="n">Stranded</th><th class="n">Below reserve</th><th class="n">Mean time</th><th class="n">Δ time</th><th class="n">Stops</th><th class="n">Cost ₹</th></tr>${Object.entries(P).map(([k,v])=>`<tr><td>${esc(nm[k]||k)}</td><td class="n">${pct(v.plan_success)}</td><td class="n">${f1(v.stranding_pct)}%</td><td class="n">${f1(v.reserve_violation_pct)}%</td><td class="n">${f1(v.mean_time_h)} h</td><td class="n">${v.time_vs_deterministic_pct>=0?"+":""}${f1(v.time_vs_deterministic_pct)}%</td><td class="n">${f1(v.mean_stops)}</td><td class="n">${Math.round(v.mean_cost_rs)}</td></tr>`).join("")}</table>
+  <h3>Energy models — trip error (MAPE %) / bias %</h3><table><tr><th>Model</th>${["in_distribution","unseen_terrain","unseen_heat","unseen_vehicle"].map(k=>`<th class="n">${k.replace("_"," ")}</th>`).join("")}</tr>${["legacy_rf","physics","gbm","hybrid"].map(m=>`<tr><td>${{legacy_rf:"Original RF",physics:"Physics",gbm:"Pure GBM",hybrid:"Physics-informed (ours)"}[m]}</td>${["in_distribution","unseen_terrain","unseen_heat","unseen_vehicle"].map(k=>`<td class="n">${f1(E[k][m].trip_mape)} / ${f1(E[k][m].trip_bias)}</td>`).join("")}</tr>`).join("")}</table>`;
+  $("#figs").innerHTML=["fig_tradeoff","fig_energy_models","fig_conformal","fig_example_plan","fig_coverage","fig_network_siting"].map(f=>`<a href="/figures/${f}.png" target="_blank"><img src="/figures/${f}.png"></a>`).join("")}
+init();
+</script>
+</body>
+</html>
